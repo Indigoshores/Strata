@@ -18,26 +18,29 @@ import (
 	"unsafe"
 )
 
-// BaselineTier defines the verified baseline and target thresholds for Qwen 3.8 Flash-Next 177B on Strix Halo.
+// BaselineTier holds MEASURED medians for one context tier. Every number here is backed by
+// pass91_validity_results_20261101_091008.json (see TestMeasuredBaselinesMatchRecordedResults), produced by the
+// validity suite in pass91_validity_suite.go: novel_code category, temperature 0.2, medium reasoning, zero prefix
+// reuse, 3 repetitions. The previous table (82-90 tok/s decode, rising acceptance with context) was retracted: it came
+// from a self-repeating template prompt and could not be reproduced. TargetPrefillTps/TargetDecodeTps are goals only.
 type BaselineTier struct {
-	ContextTier        int     `json:"context_tier"`
-	PreFixPrefillTps   float64 `json:"pre_fix_prefill_tps"`
-	TargetPrefillTps   float64 `json:"target_prefill_tps"`
-	PreMTPDecodeTps    float64 `json:"pre_mtp_decode_tps"`
-	VerifiedMTPDecode  float64 `json:"verified_mtp_decode_tps"`
-	TargetV0145Decode  float64 `json:"target_v0145_decode_tps"`
-	VerifiedAcceptance float64 `json:"verified_acceptance_pct"`
+	ContextTier            int     `json:"context_tier"`
+	MeasuredPromptTokens   int     `json:"measured_prompt_tokens"`
+	PrefillTps             float64 `json:"measured_prefill_tps"`
+	NovelCodeDecodeTps     float64 `json:"measured_novel_code_decode_tps"`
+	NovelCodeAcceptancePct float64 `json:"measured_novel_code_acceptance_pct"`
+	TargetPrefillTps       float64 `json:"target_prefill_tps"`
+	TargetDecodeTps        float64 `json:"target_decode_tps"`
 }
 
-// VerifiedBaselines returns the empirical context ladder baselines and >= 1,500 tok/s prefill / >= 80 tok/s decode targets on Strix Halo (gfx1151).
-func VerifiedBaselines() []BaselineTier {
+// MeasuredBaselines returns the measured ladder medians on Strix Halo (gfx1151), 2026-11-01. Only tiers that were
+// actually measured are listed; tiers without a measurement have no baseline and no delta is reported for them.
+func MeasuredBaselines() []BaselineTier {
 	return []BaselineTier{
-		{ContextTier: 512, PreFixPrefillTps: 363.6, TargetPrefillTps: 1100.0, PreMTPDecodeTps: 38.4, VerifiedMTPDecode: 82.1, TargetV0145Decode: 80.0, VerifiedAcceptance: 74.2},
-		{ContextTier: 1024, PreFixPrefillTps: 528.9, TargetPrefillTps: 1300.0, PreMTPDecodeTps: 39.9, VerifiedMTPDecode: 83.6, TargetV0145Decode: 80.0, VerifiedAcceptance: 73.6},
-		{ContextTier: 2048, PreFixPrefillTps: 1102.6, TargetPrefillTps: 1450.0, PreMTPDecodeTps: 49.8, VerifiedMTPDecode: 79.6, TargetV0145Decode: 80.0, VerifiedAcceptance: 73.9},
-		{ContextTier: 4096, PreFixPrefillTps: 1216.8, TargetPrefillTps: 1500.0, PreMTPDecodeTps: 37.9, VerifiedMTPDecode: 86.2, TargetV0145Decode: 80.0, VerifiedAcceptance: 75.2},
-		{ContextTier: 8192, PreFixPrefillTps: 1324.7, TargetPrefillTps: 1500.0, PreMTPDecodeTps: 35.4, VerifiedMTPDecode: 87.5, TargetV0145Decode: 80.0, VerifiedAcceptance: 84.3},
-		{ContextTier: 16384, PreFixPrefillTps: 1322.1, TargetPrefillTps: 1500.0, PreMTPDecodeTps: 40.7, VerifiedMTPDecode: 89.8, TargetV0145Decode: 80.0, VerifiedAcceptance: 85.7},
+		{ContextTier: 512, MeasuredPromptTokens: 420, PrefillTps: 727.9, NovelCodeDecodeTps: 74.8, NovelCodeAcceptancePct: 81.5, TargetPrefillTps: 1500, TargetDecodeTps: 80},
+		{ContextTier: 2048, MeasuredPromptTokens: 1965, PrefillTps: 1243.6, NovelCodeDecodeTps: 70.6, NovelCodeAcceptancePct: 77.0, TargetPrefillTps: 1500, TargetDecodeTps: 80},
+		{ContextTier: 8192, MeasuredPromptTokens: 8736, PrefillTps: 1447.7, NovelCodeDecodeTps: 62.8, NovelCodeAcceptancePct: 66.7, TargetPrefillTps: 1500, TargetDecodeTps: 80},
+		{ContextTier: 16384, MeasuredPromptTokens: 17820, PrefillTps: 1470.0, NovelCodeDecodeTps: 65.4, NovelCodeAcceptancePct: 71.5, TargetPrefillTps: 1500, TargetDecodeTps: 80},
 	}
 }
 
@@ -62,7 +65,7 @@ func BuildABMatrix(repoRoot string) []ABExperimentArm {
 			GitRef:          "v0.1.40.2 (e8ca9afd)",
 			EnvOverrides:    map[string]string{"STRATA_PREFILL_STREAM_MIN": "1024"},
 			TargetSubsystem: "Control Baseline",
-			ExpectedGain:    "Baseline: 363.6-528.9 tok/s (<1K prefill), 1,102-1,324 tok/s (2K-16K), 52.3-62.4 tok/s decode",
+			ExpectedGain:    "Control reference arm: compare against MeasuredBaselines (2026-11-01 validity-suite medians), not against retracted figures",
 			NumericalContract: "Reference FP16 WMMA / INT8 KV",
 			AcceptCriteria:  "Control reference arm for A-B-B-A interleaved runs",
 		},
@@ -72,7 +75,7 @@ func BuildABMatrix(repoRoot string) []ABExperimentArm {
 			GitRef:          "v0.1.40.2 / v0.1.45",
 			EnvOverrides:    map[string]string{"STRATA_PREFILL_STREAM_MIN": "128", "STRATA_PF_FUSED": "1"},
 			TargetSubsystem: "src/prefill/prefill.cpp (fused_nat gate)",
-			ExpectedGain:    "+108% to +175% prefill at 512-1024 tokens (363.6-528.9 -> 950-1,100+ tok/s)",
+			ExpectedGain:    "Unverified projection; measured 2026-11-01: ~728 tok/s at ~420 prompt tokens (see MeasuredBaselines)",
 			NumericalContract: "Bit-exact with 2K+ STRATA_PF_FUSED=1 path (0 bytes streamed when 24,576 experts resident)",
 			AcceptCriteria:  "512 & 1024 cold prefill >= 950 tok/s, zero decode regression",
 		},
@@ -112,9 +115,9 @@ func BuildABMatrix(repoRoot string) []ABExperimentArm {
 			GitRef:            "pass7/gfx1151-v0145-opt",
 			EnvOverrides:      map[string]string{"STRATA_SPEC_GUMBEL": "1", "STRATA_SPEC_COUPLED": "1", "STRATA_WDDM_ALT_STREAM": "1", "STRATA_SH_STREAM": "0"},
 			TargetSubsystem:   "src/core/verify.cpp + src/kernels/cuda/iq_kernels.cu (--spec 7, --mtp-q4 head, --tail-role-token 8678, Mode 8)",
-			ExpectedGain:      "+42% to +64% sustained decode throughput (78.9-86.2 tok/s engine, 82.1-89.8 tok/s client)",
+			ExpectedGain:      "Unverified projection; measured 2026-11-01 novel_code decode median 62.8-74.8 tok/s, prose about 41 tok/s (see MeasuredBaselines)",
 			NumericalContract: "Exact target distribution preserved via Gumbel-max coupling",
-			AcceptCriteria:    "Sustained client decode >= 80.0 tok/s under medium thinking alongside Port 8081",
+			AcceptCriteria:    "Median novel_code decode >= 80.0 tok/s from the validity suite under medium thinking (goal; measured baseline 62.8-74.8)",
 		},
 		{
 			ArmID:             "ARM-06",
@@ -152,6 +155,8 @@ func CTestGateSpecs() []CTestGate {
 }
 
 // BuildZeroReusePrompt generates a deterministic, unique synthetic coding prompt calibrated to targetTokens.
+// CONTROL ONLY: the prompt is hundreds of copies of one template and asks the model to continue the pattern, which is
+// the best case for prompt-lookup and MTP drafting. Do not quote its throughput as a representative result.
 // By embedding a unique runID nonce in the first 16 tokens, Strata's prefix cache is forced to REUSED = 0
 // (matching docs/AMD_HIP_PERFORMANCE.md zero-reuse benchmark discipline) without polluting code identifiers
 // with random digit strings that artificially break MTP and --lookup-chain 3 suffix drafting.
@@ -285,7 +290,7 @@ func RunLiveBenchmark(ctx context.Context, serverURL, engineLogPath string, tier
 	reasoning = validReasoning
 
 	baselines := make(map[int]BaselineTier)
-	for _, b := range VerifiedBaselines() {
+	for _, b := range MeasuredBaselines() {
 		baselines[b.ContextTier] = b
 	}
 
@@ -300,7 +305,11 @@ func RunLiveBenchmark(ctx context.Context, serverURL, engineLogPath string, tier
 
 	for _, tier := range tiers {
 		runID := fmt.Sprintf("T%d_%d", tier, time.Now().UnixNano()%1000000)
-		prompt := BuildZeroReusePrompt(tier, runID)
+		corpus := DefaultSuiteCorpus()
+		if len(corpus.Code) == 0 {
+			return report, fmt.Errorf("live ladder needs the real-source corpus (see DefaultSuiteCorpus); refusing to fall back to the repeated-template prompt")
+		}
+		prompt := BuildSuitePrompt(CatNovelCode, tier, runID, corpus, 3.2)
 
 		res, err := RunSingleHTTPBenchmark(ctx, serverURL, engineLogPath, prompt, tier, maxGen, temp, reasoning)
 		if err != nil {
@@ -308,13 +317,13 @@ func RunLiveBenchmark(ctx context.Context, serverURL, engineLogPath string, tier
 		}
 
 		if base, ok := baselines[tier]; ok {
-			res.BaselineDecodeTps = base.VerifiedMTPDecode
+			res.BaselineDecodeTps = base.NovelCodeDecodeTps
 			effectiveDecode := res.ClientDecodeTps
 			if res.EngineDecodeTps > 0 {
 				effectiveDecode = res.EngineDecodeTps
 			}
-			if base.VerifiedMTPDecode > 0 {
-				res.DeltaDecodePct = round2(((effectiveDecode - base.VerifiedMTPDecode) / base.VerifiedMTPDecode) * 100.0)
+			if base.NovelCodeDecodeTps > 0 {
+				res.DeltaDecodePct = round2(((effectiveDecode - base.NovelCodeDecodeTps) / base.NovelCodeDecodeTps) * 100.0)
 			}
 		}
 		report.Results = append(report.Results, *res)
@@ -478,6 +487,9 @@ func RunSingleHTTPBenchmark(ctx context.Context, serverURL, engineLogPath, promp
 		if engMetric, ok := readLatestEngineMetricAfterOffset(engineLogPath, logStartOffset); ok {
 			res.PromptTokens = engMetric.PromptTokens
 			res.ReusedTokens = engMetric.ReusedTokens
+			if engMetric.ReusedTokens != 0 {
+				res.Status = fmt.Sprintf("INVALID_REUSE(%d)", engMetric.ReusedTokens)
+			}
 			res.EnginePrefillTps = engMetric.PrefillTokPerS
 			res.EngineDecodeTps = engMetric.DecodeTokPerS
 			res.DraftsAccepted = engMetric.DraftsAccepted

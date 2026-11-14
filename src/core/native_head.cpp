@@ -1,14 +1,177 @@
 #include "strata/core/native_head.hpp"
+#include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
 
 #include <cuda_runtime.h>
+#include <algorithm>
+
+#include <cmath>
 #include <climits>
 #include <cstdio>
 #include <cstring>
 #include <exception>
+
+#include <cstdlib>
+
+
+#include <thread>
+
+namespace {
+
+bool env_non_zero(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && v[0] != '0' && std::strcmp(v, "false") != 0 && std::strcmp(v, "FALSE") != 0;
+}
+
+int parse_head_dec_quant(const char* v) {
+    if (v == nullptr || v[0] == '\0') return -1;
+    if (std::strcmp(v, "q4_0") == 0 || std::strcmp(v, "Q4_0") == 0 || std::strcmp(v, "2") == 0) return 2;
+    if (std::strcmp(v, "q5_0") == 0 || std::strcmp(v, "Q5_0") == 0 || std::strcmp(v, "6") == 0) return 6;
+    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "none") == 0 || std::strcmp(v, "off") == 0) return 0;
+    return -1;
+}
+
+int head_dec_target_type() {
+    if (!env_non_zero("STRATA_DENSE_DEC_HEAD")) return 0;
+    const int hq = parse_head_dec_quant(std::getenv("STRATA_HEAD_DEC_QUANT"));
+    if (hq >= 0) return hq;
+    const int dq = parse_head_dec_quant(std::getenv("STRATA_DENSE_DEC_QUANT"));
+    if (dq >= 0) return dq;
+    return 2;   // default Q4_0 when STRATA_DENSE_DEC_HEAD=1 is enabled without a quant override
+}
+
+uint16_t head_half_bits(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t e = (int32_t) ((x >> 23) & 0xff) - 127 + 15;
+    uint32_t m = x & 0x7fffffu;
+    if (e <= 0) {
+        if (e < -10) return (uint16_t) sign;
+        m |= 0x800000u;
+        const uint32_t shift = (uint32_t) (14 - e);
+        uint32_t h = m >> shift;
+        const uint32_t rem = m & ((1u << shift) - 1), half = 1u << (shift - 1);
+        if (rem > half || (rem == half && (h & 1u))) ++h;
+        return (uint16_t) (sign | h);
+    }
+    if (e >= 31) return (uint16_t) (sign | 0x7c00u);
+    uint32_t h = ((uint32_t) e << 10) | (m >> 13);
+    const uint32_t rem = m & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
+    return (uint16_t) (sign | h);
+}
+
+inline void head_write_le16(uint8_t* p, uint16_t v) {
+    p[0] = (uint8_t) (v & 0xffu);
+    p[1] = (uint8_t) ((v >> 8) & 0xffu);
+}
+
+inline void head_write_le32(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t) (v & 0xffu);
+    p[1] = (uint8_t) ((v >> 8) & 0xffu);
+    p[2] = (uint8_t) ((v >> 16) & 0xffu);
+    p[3] = (uint8_t) ((v >> 24) & 0xffu);
+}
+
+void quantize_head_row_q4_0(const float* x, uint8_t* out, int64_t ne0) {
+    const int64_t nb = ne0 / 32;
+    for (int64_t b = 0; b < nb; ++b) {
+        const float* xb = x + b * 32;
+        float amax = 0.0f, max = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            const float v = xb[j], av = std::fabs(v);
+            if (amax < av) { amax = av; max = v; }
+        }
+        const float d = max / -8.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+        uint8_t* o = out + b * 18;
+        head_write_le16(o, head_half_bits(d));
+        uint8_t* qs = o + 2;
+        for (int j = 0; j < 16; ++j) {
+            const int xi0 = (std::max)(0, (std::min)(15, (int) (xb[j] * id + 8.5f)));
+            const int xi1 = (std::max)(0, (std::min)(15, (int) (xb[j + 16] * id + 8.5f)));
+            qs[j] = (uint8_t) (xi0 | (xi1 << 4));
+        }
+    }
+}
+
+void quantize_head_row_q5_0(const float* x, uint8_t* out, int64_t ne0) {
+    const int64_t nb = ne0 / 32;
+    for (int64_t b = 0; b < nb; ++b) {
+        const float* xb = x + b * 32;
+        float amax = 0.0f, max = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            const float v = xb[j], av = std::fabs(v);
+            if (amax < av) { amax = av; max = v; }
+        }
+        const float d = max / -16.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+        uint8_t* o = out + b * 22;
+        head_write_le16(o, head_half_bits(d));
+        uint32_t qh = 0;
+        uint8_t* qs = o + 6;
+        for (int j = 0; j < 16; ++j) {
+            const int xi0 = (std::max)(0, (std::min)(31, (int) (xb[j] * id + 16.5f)));
+            const int xi1 = (std::max)(0, (std::min)(31, (int) (xb[j + 16] * id + 16.5f)));
+            qs[j] = (uint8_t) ((xi0 & 0x0f) | ((xi1 & 0x0f) << 4));
+            qh |= ((uint32_t) (xi0 & 0x10) >> 4) << j;
+            qh |= ((uint32_t) (xi1 & 0x10) >> 4) << (j + 16);
+        }
+        head_write_le32(o + 2, qh);
+    }
+}
+
+std::vector<uint8_t> quantize_head_for_decode(const void* src, int src_type, int dec_type,
+                                              int64_t ne0, int64_t ne1) {
+    const uint64_t dst_row_bytes = (uint64_t) (ne0 / 32) * (uint64_t) (dec_type == 2 ? 18 : 22);
+    const uint64_t src_row_bytes = (uint64_t) strata::kernels::native_mmvq_weight_bytes(src_type, (int) ne0, 1);
+    std::vector<uint8_t> out((size_t) (dst_row_bytes * (uint64_t) ne1));
+    const uint8_t* src_bytes = static_cast<const uint8_t*>(src);
+    auto work = [&](int64_t r0, int64_t r1) {
+        std::vector<float> row_f32((size_t) ne0);
+        for (int64_t r = r0; r < r1; ++r) {
+            const uint8_t* srow = src_bytes + (size_t) r * (size_t) src_row_bytes;
+            if (src_type == 8) {
+                const int64_t nb = ne0 / 32;
+                for (int64_t b = 0; b < nb; ++b) strata::dequantize_q8_0(srow + b * 34, row_f32.data() + b * 32);
+            } else if (src_type == 12) {
+                const int64_t nsb = ne0 / 256;
+                for (int64_t sb = 0; sb < nsb; ++sb) strata::dequantize_q4_K(srow + sb * 144, row_f32.data() + sb * 256);
+            } else if (src_type == 13) {
+                const int64_t nsb = ne0 / 256;
+                for (int64_t sb = 0; sb < nsb; ++sb) strata::dequantize_q5_K(srow + sb * 176, row_f32.data() + sb * 256);
+            } else {
+                const int64_t nsb = ne0 / 256;
+                for (int64_t sb = 0; sb < nsb; ++sb) strata::dequantize_q6_K(srow + sb * 210, row_f32.data() + sb * 256);
+            }
+            uint8_t* drow = out.data() + (size_t) r * (size_t) dst_row_bytes;
+            if (dec_type == 2) quantize_head_row_q4_0(row_f32.data(), drow, ne0);
+            else quantize_head_row_q5_0(row_f32.data(), drow, ne0);
+        }
+    };
+    const unsigned nt = (std::min)(16u, (std::max)(1u, std::thread::hardware_concurrency()));
+    if (nt <= 1 || ne1 < 16) {
+        work(0, ne1);
+        return out;
+    }
+    std::vector<std::thread> pool;
+    pool.reserve(nt);
+    for (unsigned i = 0; i < nt; ++i) {
+        const int64_t r0 = ne1 * (int64_t) i / (int64_t) nt;
+        const int64_t r1 = ne1 * (int64_t) (i + 1) / (int64_t) nt;
+        if (r0 < r1) pool.emplace_back(work, r0, r1);
+    }
+    for (auto& th : pool) th.join();
+    return out;
+}
+
+}  // namespace
+
+
+
+
 
 namespace strata::core {
 
@@ -18,10 +181,14 @@ NativeHead::~NativeHead() {
 
 void NativeHead::unload() {
     if (weights_) strata::kernels::native_q6_k_unpack(weights_);
+    if (dec_weights_) cudaFree(dec_weights_);
     if (scratch_) cudaFree(scratch_);
     if (weights_) cudaFree(weights_);
     scratch_ = nullptr;
     weights_ = nullptr;
+    dec_weights_ = nullptr;
+    dec_bytes_ = 0;
+    dec_type_ = -1;
 }
 
 bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err) {
@@ -71,7 +238,28 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
-        if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
+        const int dec_target = head_dec_target_type();
+        if (dec_target != 0 && (type_ == 14 || type_ == 13 || type_ == 12 || type_ == 8)) {
+            const uint64_t dec_bytes = strata::kernels::native_mmvq_weight_bytes(dec_target, n_in_, n_out_);
+            const std::vector<uint8_t> dec_host =
+                quantize_head_for_decode(gguf.tensor_data(*tensor), type_, dec_target, n_in_, n_out_);
+            void* dec_weights = nullptr;
+            cudaError_t dec_status = cudaMalloc(&dec_weights, dec_bytes);
+            if (dec_status == cudaSuccess)
+                dec_status = cudaMemcpy(dec_weights, dec_host.data(), dec_bytes, cudaMemcpyHostToDevice);
+            if (dec_status != cudaSuccess) {
+                if (dec_weights) cudaFree(dec_weights);
+                unload();
+                err = std::string("native head decode quant upload: ") + cudaGetErrorString(dec_status);
+                return false;
+            }
+            dec_weights_ = dec_weights;
+            dec_bytes_ = dec_bytes;
+            dec_type_ = dec_target;
+            std::fprintf(stderr, "native head: STRATA_DENSE_DEC_HEAD=1 quantized decode head to %s (%.1f MiB, replaces %.1f MiB read)\n",
+                         dec_target == 2 ? "q4_0" : "q5_0", dec_bytes / 1048576.0, bytes / 1048576.0);
+        }
+        if (!dec_weights_ && type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         return true;
     } catch (const std::exception& error) {

@@ -20,6 +20,10 @@ namespace strata::core {
 /// "gfx1151:sramecc-:xnack-"): empty for every other architecture.
 std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gcn_arch);
 
+/// Windows Strix Halo (gfx1151): launch the verify window's graph from a helper thread (`STRATA_VERIFY_ASYNC_LAUNCH=1`)
+/// so the main thread can serve GPU doorbells concurrently. Empty elsewhere or when STRATA_GFX1151_DEFAULTS=0.
+std::vector<std::pair<std::string, std::string>> launch_default_env(const char* gcn_arch, bool windows);
+
 /// Sets `arch_default_env(gcn_arch)` in this process's environment where the user has not set the variable, prints one
 /// line to stderr when it set anything, and returns the names it set.  Call once, before any engine code reads its
 /// switches (they are read lazily, at first use).

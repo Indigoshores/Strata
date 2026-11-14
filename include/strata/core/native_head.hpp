@@ -27,6 +27,10 @@ public:
     /// Plan v0.3 P6: the GGUF blocks, for the verify window's multi-column head.
     const void* weights() const { return weights_; }
     int type() const { return type_; }
+    /// Decode-only head override (opt-in STRATA_DENSE_DEC_HEAD=1): falls back to weights() / type() when inactive.
+    const void* dec_weights() const { return dec_weights_ ? dec_weights_ : weights_; }
+    int dec_type() const { return dec_weights_ ? dec_type_ : type_; }
+    uint64_t dec_weight_bytes() const { return dec_bytes_; }
     /// The device whose memory holds the weights (the one current when `load` ran; -1 before).
     int device() const { return device_; }
     /// Bytes of one vocabulary row.
@@ -34,7 +38,10 @@ public:
 
 private:
     void* weights_ = nullptr;
+    void* dec_weights_ = nullptr;
     void* scratch_ = nullptr;
+    uint64_t dec_bytes_ = 0;
+    int dec_type_ = -1;
     uint64_t bytes_ = 0;
     int n_in_ = 0, n_out_ = 0;
     int type_ = -1;
@@ -56,6 +63,7 @@ public:
     /// One row for a host token id.
     void gather_one(int64_t token, float* out, void* stream) const;
     uint64_t bytes() const { return bytes_; }
+    bool in_vram() const { return dev_ != nullptr && host_ == nullptr; }
     int type() const { return type_; }
 
 private:

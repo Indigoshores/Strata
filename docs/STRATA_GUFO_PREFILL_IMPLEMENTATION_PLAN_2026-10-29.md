@@ -1,5 +1,7 @@
 **Gufo, UD-IQ4_XS, and Strata Pass 9: prefill analysis and proposed implementation**
 
+**Current agent constraint:** Qwen3.6 subagents are excluded. Engineering stays in the Codex session; any explicitly requested delegation must use an explicitly routed cloud agent. The current isolated Flash-Next scope, which excludes Qwen3.6 worker orchestration and residency tests, is in the [updated Strycast implementation plan](../../strycast-bench-tools/results/QWEN38_STRYCAST_ISOLATED_IMPLEMENTATION_PLAN_2026-10-29.md).
+
 Date: October 29, 2026. Target: Windows, AMD Strix Halo gfx1151, 128 GB UMA, Qwen3.8-Flash-Next 177B, UD-IQ4_XS, single interactive user.
 
 Status: plan for review. No engine, server, model, launcher, or benchmark code was changed for this assessment. No GPU benchmark or service restart was performed. Proposed speed improvements remain unmeasured.
@@ -99,7 +101,7 @@ Status: plan for review. No engine, server, model, launcher, or benchmark code w
 
 6. **Execution plan using subagents after review**
 
-   These are proposed work packages, not subagent definitions or invocations. Expand each approved package into the required 200-line structured prompt before dispatch. For native Gemini subagents, explicitly use `Model: "flash"`, canonical `gemini-3.8-flash`; never inherit the local model. If that native route is unavailable, report it rather than silently substituting an inherited local worker.
+   These are proposed cloud work packages, not subagent definitions or invocations. Qwen3.6 and other local-model subagents are forbidden. Expand each explicitly requested package into the required 200-line structured prompt before dispatch. For native Gemini subagents, explicitly use `Model: "flash"`, canonical `gemini-3.8-flash`; never inherit the local model. If that native route is unavailable, the Codex session continues the work without substituting a local worker.
 
    The coordinator owns integration, source identity, baseline protection, and GPU scheduling. Use at most three workers concurrently. GPU experiments run serially, regardless of how many workers are active. Inspect repository-local rules before assigning any Gufo writes. Use isolated worktrees/staged builds and keep the production launcher and champion binary untouched.
 

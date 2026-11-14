@@ -117,6 +117,12 @@ bool native_q6_k_packed_enabled();
 bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what);
 void native_q6_k_unpack(const void* weights);
 
+/// Decode-only weight override (opt-in STRATA_DENSE_DEC_QUANT=q4_0|q5_0): maps an original GGUF-layout device weight
+/// pointer to a quantized decode-only device buffer (dec_type 2 = Q4_0 or 6 = Q5_0) so decode MMVQ calls read the
+/// smaller decode copy while leaving WeightRef::native_data/native_type untouched for the prompt path.
+void native_decode_override_register(const void* orig_weights, int dec_type, const void* dec_data, int n_in, int n_out);
+void native_decode_override_unregister(const void* orig_weights);
+
 void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream);
 

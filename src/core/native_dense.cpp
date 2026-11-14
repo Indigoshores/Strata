@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/dequant.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -67,6 +68,80 @@ bool hc_q8_env() {
 #endif
     }();
     return on;
+}
+bool dense_q6_packed_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_DENSE_Q6_PACKED");
+        return v != nullptr && (v[0] == '1' || std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0);
+    }();
+    return on;
+}
+int dense_dec_quant_env() {
+    static const int type = [] {
+        const char* v = std::getenv("STRATA_DENSE_DEC_QUANT");
+        if (v == nullptr || v[0] == '\0') return 0;
+        if (std::strcmp(v, "q4_0") == 0 || std::strcmp(v, "Q4_0") == 0) return 2;
+        if (std::strcmp(v, "q5_0") == 0 || std::strcmp(v, "Q5_0") == 0) return 6;
+        return 0;
+    }();
+    return type;
+}
+bool dense_dec_flag(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && v[0] != '0' && std::strcmp(v, "false") != 0 && std::strcmp(v, "FALSE") != 0;
+}
+bool dense_dec_head_env() {
+    static const bool on = dense_dec_flag("STRATA_DENSE_DEC_HEAD");
+    return on;
+}
+bool dense_dec_all_env() {
+    static const bool on = dense_dec_flag("STRATA_DENSE_DEC_ALL");
+    return on;
+}
+bool dense_dec_shexp_env() {
+    static const bool on = dense_dec_flag("STRATA_DENSE_DEC_SHEXP") || dense_dec_all_env();
+    return on;
+}
+bool dense_dec_kquants_env() {
+    static const bool on = dense_dec_flag("STRATA_DENSE_DEC_KQUANTS") || dense_dec_all_env();
+    return on;
+}
+int dense_dec_attn_kv_env() {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_DENSE_DEC_ATTN_KV");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return (v[0] != '0' && std::strcmp(v, "false") != 0 && std::strcmp(v, "FALSE") != 0) ? 1 : 0;
+    }();
+    return mode;
+}
+bool dense_dec_eligible(const std::string& name, int src_type, int64_t ne0, int64_t ne1) {
+    if (dense_dec_quant_env() == 0) return false;
+    const bool is_kquant = (src_type == 12 || src_type == 13);
+    if (src_type != 8 && src_type != 14 && !(is_kquant && dense_dec_kquants_env())) return false;
+    if (ne0 % 32 != 0) return false;
+    if ((src_type == 12 || src_type == 13 || src_type == 14) && ne0 % 256 != 0) return false;
+    const bool is_shexp = name.find("shexp") != std::string::npos;
+    const int64_t min_dim = (dense_dec_all_env() || (is_shexp && dense_dec_shexp_env())) ? 512 : 1024;
+    if (ne0 < min_dim || ne1 < min_dim) return false;
+    const bool is_head = (name == "output.weight" || name.find("lm_head") != std::string::npos);
+    if (is_head && !dense_dec_head_env()) return false;
+    if (name.find("ple") != std::string::npos) return false;
+    if (name.find("hc_") != std::string::npos) return false;
+    if (name.find("ffn_gate_inp") != std::string::npos) return false;
+    const bool is_attn_kv = name.find(".attn_k.") != std::string::npos || name.find(".attn_v.") != std::string::npos;
+    if (is_attn_kv) {
+        const int kv = dense_dec_attn_kv_env();
+        if (kv == 0 || (kv < 0 && dense_dec_all_env())) return false;
+    }
+    return true;
+}
+std::mutex& dec_override_keys_mutex() {
+    static std::mutex m;
+    return m;
+}
+std::map<const NativeDense*, std::vector<const void*>>& dec_override_keys_map() {
+    static std::map<const NativeDense*, std::vector<const void*>> m;
+    return m;
 }
 bool hc_q8_name(const std::string& name) {
     if (name == "output_hc_down.weight" || name == "output_hc_up.weight") return true;   // S25: the final mixer too
@@ -137,6 +212,119 @@ std::vector<uint8_t> q8_0_of_bf16(const uint16_t* x, uint64_t n) {
     for (auto& th : pool) th.join();
     return out;
 }
+inline void write_le16(uint8_t* p, uint16_t v) {
+    p[0] = (uint8_t) (v & 0xffu);
+    p[1] = (uint8_t) ((v >> 8) & 0xffu);
+}
+inline void write_le32(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t) (v & 0xffu);
+    p[1] = (uint8_t) ((v >> 8) & 0xffu);
+    p[2] = (uint8_t) ((v >> 16) & 0xffu);
+    p[3] = (uint8_t) ((v >> 24) & 0xffu);
+}
+void quantize_row_q4_0_exact(const float* x, uint8_t* out, int64_t ne0) {
+    const int64_t nb = ne0 / 32;
+    for (int64_t b = 0; b < nb; ++b) {
+        const float* xb = x + b * 32;
+        float amax = 0.0f;
+        float max = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            const float v = xb[j];
+            const float av = std::fabs(v);
+            if (amax < av) {
+                amax = av;
+                max = v;
+            }
+        }
+        const float d = max / -8.0f;
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        uint8_t* o = out + b * 18;
+        write_le16(o, half_bits(d));
+        uint8_t* qs = o + 2;
+        for (int j = 0; j < 16; ++j) {
+            const float x0 = xb[j] * id;
+            const float x1 = xb[j + 16] * id;
+            const int xi0 = (std::max)(0, (std::min)(15, (int) (x0 + 8.5f)));
+            const int xi1 = (std::max)(0, (std::min)(15, (int) (x1 + 8.5f)));
+            qs[j] = (uint8_t) (xi0 | (xi1 << 4));
+        }
+    }
+}
+void quantize_row_q5_0_exact(const float* x, uint8_t* out, int64_t ne0) {
+    const int64_t nb = ne0 / 32;
+    for (int64_t b = 0; b < nb; ++b) {
+        const float* xb = x + b * 32;
+        float amax = 0.0f;
+        float max = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            const float v = xb[j];
+            const float av = std::fabs(v);
+            if (amax < av) {
+                amax = av;
+                max = v;
+            }
+        }
+        const float d = max / -16.0f;
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        uint8_t* o = out + b * 22;
+        write_le16(o, half_bits(d));
+        uint32_t qh = 0;
+        uint8_t* qs = o + 6;
+        for (int j = 0; j < 16; ++j) {
+            const float x0 = xb[j] * id;
+            const float x1 = xb[j + 16] * id;
+            const int xi0 = (std::max)(0, (std::min)(31, (int) (x0 + 16.5f)));
+            const int xi1 = (std::max)(0, (std::min)(31, (int) (x1 + 16.5f)));
+            qs[j] = (uint8_t) ((xi0 & 0x0f) | ((xi1 & 0x0f) << 4));
+            qh |= ((uint32_t) (xi0 & 0x10) >> 4) << j;
+            qh |= ((uint32_t) (xi1 & 0x10) >> 4) << (j + 16);
+        }
+        write_le32(o + 2, qh);
+    }
+}
+std::vector<uint8_t> quantize_dense_for_decode(const void* src, int src_type, int dec_type,
+                                               int64_t ne0, int64_t ne1) {
+    const uint64_t dst_row_bytes = (uint64_t) (ne0 / 32) * (uint64_t) (dec_type == 2 ? 18 : 22);
+    const uint64_t src_row_bytes = (uint64_t) strata::kernels::native_mmvq_weight_bytes(src_type, (int) ne0, 1);
+    std::vector<uint8_t> out((size_t) (dst_row_bytes * (uint64_t) ne1));
+    const uint8_t* src_bytes = static_cast<const uint8_t*>(src);
+    auto work = [&](int64_t r0, int64_t r1) {
+        std::vector<float> row_f32((size_t) ne0);
+        for (int64_t r = r0; r < r1; ++r) {
+            const uint8_t* srow = src_bytes + (size_t) r * (size_t) src_row_bytes;
+            if (src_type == 8) {
+                const int64_t nb = ne0 / 32;
+                for (int64_t b = 0; b < nb; ++b) strata::dequantize_q8_0(srow + b * 34, row_f32.data() + b * 32);
+            } else if (src_type == 12) {
+                const int64_t nsb = ne0 / 256;
+                for (int64_t sb = 0; sb < nsb; ++sb) strata::dequantize_q4_K(srow + sb * 144, row_f32.data() + sb * 256);
+            } else if (src_type == 13) {
+                const int64_t nsb = ne0 / 256;
+                for (int64_t sb = 0; sb < nsb; ++sb) strata::dequantize_q5_K(srow + sb * 176, row_f32.data() + sb * 256);
+            } else {
+                const int64_t nsb = ne0 / 256;
+                for (int64_t sb = 0; sb < nsb; ++sb) strata::dequantize_q6_K(srow + sb * 210, row_f32.data() + sb * 256);
+            }
+            uint8_t* drow = out.data() + (size_t) r * (size_t) dst_row_bytes;
+            if (dec_type == 2) quantize_row_q4_0_exact(row_f32.data(), drow, ne0);
+            else quantize_row_q5_0_exact(row_f32.data(), drow, ne0);
+        }
+    };
+    const unsigned nt = (std::min)(8u, (std::max)(1u, std::thread::hardware_concurrency()));
+    if (nt <= 1 || ne1 < 16) {
+        work(0, ne1);
+        return out;
+    }
+    std::vector<std::thread> pool;
+    pool.reserve(nt);
+    for (unsigned i = 0; i < nt; ++i) {
+        const int64_t r0 = ne1 * (int64_t) i / (int64_t) nt;
+        const int64_t r1 = ne1 * (int64_t) (i + 1) / (int64_t) nt;
+        if (r0 < r1) pool.emplace_back(work, r0, r1);
+    }
+    for (auto& th : pool) th.join();
+    return out;
+}
 bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
@@ -158,6 +346,10 @@ struct Pending {
     uint64_t bytes;
     DevicePtr data;
     DevicePtr packed;   // STRATA_Q8_PACKED=1 copy, or null
+    int dec_type = 0;
+    uint64_t dec_bytes = 0;
+    DevicePtr dec_override;   // STRATA_DENSE_DEC_QUANT=q4_0|q5_0 decode-only copy, or null
+    std::string name;
 };
 }
 
@@ -246,6 +438,20 @@ NativeDense::~NativeDense() {
             for (void*& b : cl)
                 if (b != nullptr && std::find(weights_.begin(), weights_.end(), b) != weights_.end()) b = nullptr;
     for (const void* p : packed_keys_) strata::kernels::native_q8_0_packed_unregister(p);
+    for (const void* p : q6_packed_keys_) strata::kernels::native_q6_k_unpack(p);
+    {
+        std::vector<const void*> dec_keys;
+        {
+            std::lock_guard<std::mutex> lock(dec_override_keys_mutex());
+            auto& m = dec_override_keys_map();
+            auto it = m.find(this);
+            if (it != m.end()) {
+                dec_keys = std::move(it->second);
+                m.erase(it);
+            }
+        }
+        for (const void* p : dec_keys) strata::kernels::native_decode_override_unregister(p);
+    }
     if (scratch_) cudaFree(scratch_);
     for (void* p : weights_) cudaFree(p);
 }
@@ -362,10 +568,29 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 max_in = (std::max)(max_in, (int) ref.ne0);
                 total += bytes;
                 allocated += alloc_bytes(bytes);
+                const int dec_type = dense_dec_quant_env();
+                const bool dec_eligible = dec_type != 0 && dense_dec_eligible(tensor.name, (int) tensor.type, ref.ne0, ref.ne1);
+                DevicePtr dec_override;
+                uint64_t dec_bytes = 0;
+                if (dec_eligible) {
+                    dec_bytes = strata::kernels::native_mmvq_weight_bytes(dec_type, (int) ref.ne0, (int) ref.ne1);
+                    const std::vector<uint8_t> dec_host =
+                        quantize_dense_for_decode(gguf.tensor_data(tensor), (int) tensor.type, dec_type, ref.ne0, ref.ne1);
+                    void* dec_alloc = nullptr;
+                    auto dec_status = cudaMalloc(&dec_alloc, dec_bytes);
+                    dec_override.reset(dec_alloc);
+                    if (dec_status == cudaSuccess)
+                        dec_status = cudaMemcpy(dec_override.get(), dec_host.data(), dec_bytes, cudaMemcpyHostToDevice);
+                    if (dec_status != cudaSuccess) {
+                        err = "native dense decode quant upload " + tensor.name + ": " + cudaGetErrorString(dec_status);
+                        return false;
+                    }
+                    allocated += alloc_bytes(dec_bytes);
+                }
                 // STRATA_Q8_PACKED=1: a second, packed copy of an eligible Q8_0 matrix for the decode MMVQ (the GGUF
                 // copy stays: the prompt path's GEMMs read it).
                 DevicePtr packed;
-                if (tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&   // the PLE has its own kernel
+                if (!dec_eligible && tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&   // the PLE has its own kernel
                     strata::kernels::native_q8_0_packed_enabled() &&
                     strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1)) {
                     std::vector<uint8_t> host(bytes);
@@ -381,7 +606,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         return false;
                     }
                 }
-                pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed)});
+                pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed),
+                                          dec_eligible ? dec_type : 0, dec_bytes, std::move(dec_override), tensor.name});
             }
             if (hc_q8_env())
                 for (const auto& tensor : gguf.tensors()) {
@@ -475,10 +701,24 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         weights_.reserve(pending.size());
         uint64_t packed_bytes = 0;
         size_t packed_count = 0;
+        std::vector<const void*> dec_keys;
+        uint64_t dec_override_bytes = 0;
+        uint64_t dec_orig_bytes = 0;
+        int dec_used_type = 0;
         for (auto& item : pending) {
             item.ref->native_data = item.data.get();
             item.ref->native_type = item.type;
             item.ref->native_q8_1 = scratch.get();
+            const bool has_dec_override = (bool) item.dec_override;
+            if (item.dec_override) {
+                strata::kernels::native_decode_override_register(
+                    item.data.get(), item.dec_type, item.dec_override.get(), (int) item.ref->ne0, (int) item.ref->ne1);
+                dec_keys.push_back(item.data.get());
+                dec_override_bytes += item.dec_bytes;
+                dec_orig_bytes += item.bytes;
+                dec_used_type = item.dec_type;
+                weights_.push_back(item.dec_override.release());
+            }
             if (item.packed) {
                 strata::kernels::native_q8_0_packed_register(item.data.get(), item.packed.get(), (int) item.ref->ne0,
                                                              (int) item.ref->ne1);
@@ -487,11 +727,30 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 ++packed_count;
                 weights_.push_back(item.packed.release());
             }
+            if (!has_dec_override && item.type == 14 && item.name != "blk.1.ple_key.weight" && dense_q6_packed_env() && strata::kernels::native_q6_k_packed_enabled()) {
+                if (strata::kernels::native_q6_k_pack(item.data.get(), (int) item.ref->ne0, (int) item.ref->ne1, "")) {
+                    q6_packed_keys_.push_back(item.data.get());
+                }
+            }
             weights_.push_back(item.data.release());
         }
         if (packed_count)
             std::fprintf(stderr, "native dense: STRATA_Q8_PACKED=1 packed %zu Q8_0 matrices for decode (+%.1f MiB)\n",
                          packed_count, packed_bytes / 1048576.0);
+        if (!q6_packed_keys_.empty())
+            std::fprintf(stderr, "native dense: STRATA_DENSE_Q6_PACKED=1 packed %zu Q6_K matrices for decode\n", q6_packed_keys_.size());
+        if (!dec_keys.empty()) {
+            const size_t dec_count = dec_keys.size();
+            {
+                std::lock_guard<std::mutex> lock(dec_override_keys_mutex());
+                dec_override_keys_map()[this] = std::move(dec_keys);
+            }
+            std::fprintf(stderr,
+                         "native dense: STRATA_DENSE_DEC_QUANT=%s quantized %zu matrices for decode (+%.1f MiB, replaces %.1f MiB read -> -%.1f%%)\n",
+                         dec_used_type == 2 ? "q4_0" : "q5_0", dec_count,
+                         dec_override_bytes / 1048576.0, dec_orig_bytes / 1048576.0,
+                         dec_orig_bytes ? 100.0 * (1.0 - (double) dec_override_bytes / (double) dec_orig_bytes) : 0.0);
+        }
         scratch_ = scratch.release();
         bytes_ = total + hc_q8_bytes;
         allocated_ = allocated;

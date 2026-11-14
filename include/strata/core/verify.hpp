@@ -39,6 +39,7 @@
 #include <vector>
 
 namespace strata::core {
+class DFlashDrafter;
 
 /// 0.1.43 (STRATA_ADAPT_OVERLAP): the adaptive tier's copies still landing while a decode window runs.  The window's
 /// residency tables are the baseline's (the swapped-in experts are resident from the window's first layer), but their
@@ -123,6 +124,19 @@ public:
     static bool nan_guard_on();
     /// The most tokens one window holds (`init`'s `max_t`; 0 before it).
     int max_t() const { return max_t_; }
+    cudaStream_t stream() const { return cs_; }
+    void set_dflash(DFlashDrafter* dflash) { dflash_ = dflash; if (next_) next_->set_dflash(dflash); }
+    DFlashDrafter* dflash() const { return dflash_; }
+    /// DFlash2 (before init): keep the completed outputs of these layers (zero-based; the mean of the hc streams) for every row of
+    /// each window in a device buffer, tap_dev() = [max_t][n_taps][n_embd] floats, valid until the next window.
+    void set_taps(const std::vector<int>& layers) { tap_req_ = layers; }
+    const float* tap_dev() const { return tap_dev_; }
+    bool tapping() const { return tap_on_; }
+    void set_batch_taps(bool on) { tap_batch_ = on; }
+    int tap_total() const;
+    bool tapping_chain() const;
+    bool gather_taps_host(float* dst, int row0, int rows, std::string& err);
+    bool gather_taps(float* landing, int landing_device, int row0, int rows, int dst_row0, cudaStream_t wait_stream, std::string& err);
     /// The sampling the verify window's head applies (temperature / top_p / top_k / seed).  Set per
     /// request; greedy by default.  The sampling itself runs OUTSIDE the captured graph - its
     /// parameters would otherwise be baked forever - so this can change between requests freely.
@@ -296,7 +310,6 @@ public:
         return true;
     }
     double ms_gate = 0;   ///< host time spent holding a layer's plan for the adaptive copies (decode timing prints it)
-    cudaStream_t stream() const { return cs_; }
     int device() const { return device_; }
     /// Capture every window size and the commit graph now (a capture syncs the stream: never with a window in flight).
     bool capture_all(std::string& err);
@@ -557,6 +570,18 @@ private:
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
     float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
+    bool tap_on_ = false;
+    bool tap_batch_ = false;                      ///< set_batch_taps
+    std::vector<int> tap_req_;                    ///< set_taps
+    std::vector<int> tap_layers_;                 ///< the tapped layer ids (zero-based, completed outputs)
+    std::vector<int> tap_slot_;                   ///< layer -> slot in tap_layers_, or -1
+    float* tap_dev_ = nullptr;                    ///< [max_t][n_taps][n_embd]
+    float* tap_scratch_ = nullptr;                ///< one row's streams, [hc][n_embd]
+    cudaStream_t tap_cs_ = nullptr;               ///< gather_taps: this stage's copies of its taps (lazily created on device_)
+    cudaEvent_t tap_ev_ = nullptr;
+    float* h_tap_ = nullptr;     float* m_tap_ = nullptr;       ///< the mapped copy of tap_dev_
+    std::FILE* tap_file_ = nullptr;
+    void tap_write(int T, const int32_t* tokens, int64_t pos0);
     uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags
     int nf_row_ = -1;                     ///< nonfinite_row()
     int64_t nf_pos_ = -1;                 ///< nonfinite_pos()
@@ -635,6 +660,7 @@ private:
     int32_t* h_tree_pos_ = nullptr;     int32_t* m_tree_pos_ = nullptr;
     int32_t* h_tree_parent_ = nullptr;  int32_t* m_tree_parent_ = nullptr;
     uint32_t* h_tree_mask_ = nullptr;   uint32_t* m_tree_mask_ = nullptr;
+    DFlashDrafter* dflash_ = nullptr;
 };
 
 }  // namespace strata::core
