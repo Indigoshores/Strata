@@ -2,6 +2,7 @@
 #include "strata/spec/draft_policy.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace strata::spec {
 namespace {
@@ -10,6 +11,7 @@ namespace {
 // measured round times replace it). Between the RTX 5070's measured curves: +10 ms per token with every missed expert
 // on the CPU (bench/results/2026-09-27-spec/window-cost), flatter with the default CPU/DMA split.
 constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6};
+constexpr double kDf2Shape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.07, 1.14, 1.21, 1.28, 1.35, 1.42, 1.49};
 constexpr double kCostAlpha = 0.1;    // EMA weight of a new round time
 constexpr double kTokAlpha = 0.05;    // EMA weight of a new MTP window outcome
 constexpr double kDecay = 0.97;       // lookup counts: older windows fade
@@ -39,15 +41,20 @@ double DraftPolicy::lookup_rate(int match) const {
 double DraftPolicy::cost_ms(int t) const {
     t = std::clamp(t, 1, kMaxT);
     if (cost_n_[t] > 0) return cost_[t];
+    static const bool flat_df2 = [] {
+        const char* e = std::getenv("STRATA_DF2_MARGINAL");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    const double* shape = flat_df2 ? kDf2Shape : kShape;
     // scale from the measured sizes, weighting each by how often it was seen
     double num = 0.0, den = 0.0;
     for (int u = 1; u <= kMaxT; ++u)
         if (cost_n_[u] > 0) {
             const double w = std::min(cost_n_[u], 20.0);
-            num += w * cost_[u] * kShape[t] / kShape[u];
+            num += w * cost_[u] * shape[t] / shape[u];
             den += w;
         }
-    return den > 0 ? num / den : kShape[t];
+    return den > 0 ? num / den : shape[t];
 }
 
 bool DraftPolicy::stale(int t) const { return cost_n_[t] > 0 && rounds_ - last_[t] > kStaleRounds; }

@@ -179,6 +179,10 @@ public:
     const uint16_t* tensor_bf16(const char* name) const { return bf16(name); }
     const void* tensor_q8(const char* name) const { return q8(name); }
     QsaState& kv_state_rw() { return st_; }
+    /// subset in the main head's own layout, on `dev`, gathered from `vocab_path`.  False (and DFlash2 gathers its own)
+    /// for a Q4_0 copy (--mtp-q4 head), a repacked Q6_K / Q8_0 subset, a head on another card, another vocabulary file or no subset at all.
+    struct DraftHeadView { const uint8_t* rows = nullptr; const int32_t* vocab_dev = nullptr; const std::vector<int32_t>* vocab_host = nullptr; int64_t n = 0; int type = -1; };
+    bool draft_head_view(const NativeHead* head, const std::string& vocab_path, DraftHeadView& out) const;
     int64_t first_needed() const { return (window_ > 0 && prompt_len_ > 0) ? prompt_len_ - window_ - 64 : 0; }
     int device() const { return device_; }
     bool idle(std::string& err) {
@@ -269,6 +273,7 @@ private:
     // Slot drafters borrow immutable weights and head; each still owns its state and scratch.
     bool owns_weights_ = true;
     bool owns_draft_head_ = true;
+    bool dhead_plain_ = false;               ///< the subset is the main head's rows as gathered (no Q4_0 copy, no repack)
     void* state_arena_ = nullptr;
     QsaState st_;
     void* arena_ = nullptr;

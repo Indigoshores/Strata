@@ -100,6 +100,15 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
     return t;
 }
 
+std::vector<std::pair<std::string, std::string>> launch_default_env(const char* gcn_arch, bool windows) {
+    std::vector<std::pair<std::string, std::string>> t;
+    if (!windows || !strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) return t;
+    const char* off = std::getenv("STRATA_GFX1151_DEFAULTS");
+    if (off != nullptr && off[0] == '0') return t;
+    t = {{"STRATA_VERIFY_ASYNC_LAUNCH", "1"}};
+    return t;
+}
+
 std::vector<std::string> apply_arch_defaults(const char* gcn_arch) {
     std::vector<std::string> set;
     for (const auto& kv : arch_default_env(gcn_arch)) {
@@ -119,6 +128,25 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch) {
                      g12 ? "STRATA_GFX12_DEFAULTS" : "STRATA_GFX1151_DEFAULTS");
         for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
         std::fprintf(stderr, "\n");
+    }
+#if defined(_WIN32)
+    constexpr bool win_host = true;
+#else
+    constexpr bool win_host = false;
+#endif
+    std::vector<std::string> lau;
+    for (const auto& kv : launch_default_env(gcn_arch, win_host)) {
+        if (std::getenv(kv.first.c_str()) != nullptr) continue;
+#if defined(_WIN32)
+        _putenv_s(kv.first.c_str(), kv.second.c_str());
+#else
+        setenv(kv.first.c_str(), kv.second.c_str(), 0);
+#endif
+        lau.push_back(kv.first);
+    }
+    if (!lau.empty()) {
+        std::fprintf(stderr, "strata: gfx1151 (Strix Halo): the verify window's graph is launched from a helper thread (the main thread serves the doorbells meanwhile; STRATA_GFX1151_DEFAULTS=0 or STRATA_VERIFY_ASYNC_LAUNCH=0 turns it off)\n");
+        set.insert(set.end(), lau.begin(), lau.end());
     }
     return set;
 }

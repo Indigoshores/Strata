@@ -613,6 +613,19 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
     return bytes;
 }
 
+bool MtpDrafter::draft_head_view(const NativeHead* head, const std::string& vocab_path, DraftHeadView& out) const {
+    if (head == nullptr || head != head_ || dhead_ == nullptr || dvocab_ == nullptr || !owns_draft_head_ || !dhead_plain_) return false;
+    if (dhead_type_ != head->type() || vocab_path != vocab_file()) return false;
+    if (head->device() >= 0 && head->device() != device_) return false;
+    if (dvocab_host_.size() != (size_t) n_dvocab_) return false;
+    out.rows = dhead_;
+    out.vocab_dev = dvocab_;
+    out.vocab_host = &dvocab_host_;
+    out.n = n_dvocab_;
+    out.type = dhead_type_;
+    return true;
+}
+
 bool MtpDrafter::setup_coupled(std::string& err) {
     const int64_t nv = dhead_ != nullptr ? n_dvocab_ : n_vocab_;
     const size_t scratch = strata::kernels::coupled_draft_scratch_bytes((int) nv);
@@ -795,7 +808,9 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             std::fprintf(stderr, "strata mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) n_dvocab_,
                          (double) (n_dvocab_ * row_bytes) / 1048576.0);
             dhead_type_ = head->type();
+            dhead_plain_ = !q4_head_;
             if (q4_head_ && !make_q4_head(err)) return false;
+            if (dhead_type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) dhead_plain_ = false;
             if (dhead_type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
                 strata::kernels::native_q6_k_pack(dhead_, (int) (row_bytes / 210) * 256, (int) n_dvocab_,
                                                   "MTP draft head");

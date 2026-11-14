@@ -35,10 +35,21 @@ type ProductionConfig struct {
 	ReasoningEffort string            `json:"reasoning_effort,omitempty"`
 	EffortPosition  string            `json:"effort_position,omitempty"`
 	PreOpenThink    bool              `json:"pre_open_think,omitempty"`
-	Tokenizer   string            `json:"tokenizer"`
-	LibDirs     []string          `json:"lib_dirs"`
-	Env         map[string]string `json:"env"`
-	Args        []string          `json:"args"`
+	ClampNoneEffort bool              `json:"clamp_none_effort,omitempty"`
+	Tokenizer       string            `json:"tokenizer"`
+	Vision          *VisionConfig     `json:"vision,omitempty"`
+	LibDirs         []string          `json:"lib_dirs"`
+	Env             map[string]string `json:"env"`
+	Args            []string          `json:"args"`
+}
+
+// VisionConfig holds multimodal vision encoder settings for strata-vision.exe.
+type VisionConfig struct {
+	Exe     string `json:"exe"`
+	GPU     bool   `json:"gpu"`
+	MMProj  string `json:"mmproj"`
+	Model   string `json:"model"`
+	Threads int    `json:"threads"`
 }
 
 // SamplingConfig holds default temperature and top_p settings.
@@ -324,7 +335,7 @@ func AuditConfig(configPath, repoRoot string) (*ConfigAuditReport, error) {
 	if strings.Contains(strings.ToLower(cfg.ModelName), "177b") || strings.Contains(strings.ToLower(cfg.ModelName), "qwen 3.8") {
 		if effortPos == "end" && !cfg.PreOpenThink {
 			addCheck("CFG-10d", "Thinking Alignment", "effort_position == end && pre_open_think == false", "PASS", "end (pre_open_think=false)", fmt.Sprintf("%s (pre_open_think=%v)", effortPos, cfg.PreOpenThink),
-				"Matches Pass 9.1 Reference (--tail-role-token 8678 + native <think> generation, 81.8-90.5 tok/s)")
+				"Matches Pass 9.1 Reference (--tail-role-token 8678 + native <think> generation)")
 		} else {
 			addCheck("CFG-10d", "Thinking Alignment", "effort_position == end && pre_open_think == false", "FAIL", "end (pre_open_think=false)", fmt.Sprintf("%s (pre_open_think=%v)", effortPos, cfg.PreOpenThink),
 				"Qwen 3.8 177B requires effort_position='end' (--tail-role-token 8678) without PreOpenThink tag inflation")

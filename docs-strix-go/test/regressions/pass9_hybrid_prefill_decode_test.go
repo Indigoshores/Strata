@@ -82,14 +82,22 @@ func TestPass9HybridPrefillDecodeInvariants(t *testing.T) {
 		t.Errorf("invariant violation: --spec must be '7', got %q (present=%v)", val, ok)
 	}
 
-	// 6. Memory Safety Invariant: Vision must NOT be enabled in strata-qwen177b.json to prevent 81.6 GiB commit limit breach
-	if _, ok := argMap["--vision"]; ok {
-		t.Errorf("invariant violation: --vision must NOT be passed in args (exhausts Windows commit limit)")
-	}
+	// 6. Multimodal Vision Invariant: Vision must be configured in CPU mode (gpu=false) with strata-vision.exe and mmproj-BF16.gguf
 	var rawMap map[string]any
 	_ = json.Unmarshal(raw, &rawMap)
-	if _, ok := rawMap["vision"]; ok {
-		t.Errorf("invariant violation: 'vision' block must NOT be present in strata-qwen177b.json")
+	visObj, ok := rawMap["vision"].(map[string]any)
+	if !ok {
+		t.Errorf("invariant violation: 'vision' block must be present in strata-qwen177b.json")
+	} else {
+		if exe, _ := visObj["exe"].(string); !strings.HasSuffix(strings.ToLower(exe), "strata-vision.exe") {
+			t.Errorf("invariant violation: vision.exe must point to strata-vision.exe, got %q", exe)
+		}
+		if gpu, okGpu := visObj["gpu"].(bool); !okGpu || gpu {
+			t.Errorf("invariant violation: vision.gpu must be false (CPU mode preserves UMA VRAM headroom), got %v", visObj["gpu"])
+		}
+		if mmproj, _ := visObj["mmproj"].(string); !strings.HasSuffix(strings.ToLower(mmproj), "mmproj-bf16.gguf") {
+			t.Errorf("invariant violation: vision.mmproj must point to mmproj-BF16.gguf, got %q", mmproj)
+		}
 	}
 
 	// 7. Reasoning Effort Invariant: reasoning_effort='none' is strictly forbidden
@@ -121,8 +129,8 @@ func TestPass9HybridPrefillDecodeInvariants(t *testing.T) {
 			if !healthResp.Loaded {
 				t.Errorf("live server report loaded=false, want true")
 			}
-			if healthResp.Vision {
-				t.Errorf("live server report vision=true, want false for commit headroom")
+			if !healthResp.Vision {
+				t.Errorf("live server report vision=false, want true")
 			}
 		}
 	}

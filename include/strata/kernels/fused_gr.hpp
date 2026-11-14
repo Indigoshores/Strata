@@ -49,6 +49,11 @@ struct FusedGrArgs {
     /// 32 contiguous values here ([row][col / 32]).  w_inject stays bf16.
     const float* s_down = nullptr;
     const float* s_up = nullptr;
+    /// Optional decode weight quantization (STRATA_HC_DEC_QUANT=q5_0|q4_0): Q5_0 (hc_qtype=6) or Q4_0 (hc_qtype=2)
+    /// copies of q8_down / q8_up; fused_gr_read_multi only.
+    const uint8_t* q_down = nullptr;
+    const uint8_t* q_up = nullptr;
+    int hc_qtype = 0;
 };
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
@@ -60,6 +65,13 @@ void fused_gr_read(const FusedGrArgs& a, void* stream);
 /// The inverse for a path with no Q8 kernel: bf16 (round to nearest even) of d * q for `n_blocks` Q8_0 blocks.
 void fused_gr_dequant_q8_0(const uint8_t* q8, uint16_t* bf16, int64_t n_blocks, void* stream);
 void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks, void* stream);
+/// Optional decode HC quantization helpers (STRATA_HC_DEC_QUANT=q5_0|q4_0 -> 6=Q5_0, 2=Q4_0, 0=off/Q8_0).
+int fused_gr_hc_dec_quant_env();
+void fused_gr_quantize_q5_0_from_q8_0(const uint8_t* q8, uint8_t* out, int64_t n_blocks, void* stream);
+void fused_gr_quantize_q4_0_from_q8_0(const uint8_t* q8, uint8_t* out, int64_t n_blocks, void* stream);
+/// Pre-quantize and cache (q8_down, q8_up) before graph capture so fused_gr_read_multi uses Q5_0/Q4_0 automatically.
+bool fused_gr_prepare_hc_dec(const uint8_t* q8_down, const uint8_t* q8_up, void* stream);
+void fused_gr_release_hc_dec(const uint8_t* q8_down, const uint8_t* q8_up);
 
 /// Plan v0.3 P6: the same read for up to 8 tokens that share the weights (a verify window): the weights are read
 /// once for all of them.  `a[t]` is token t's arguments (its own R, pending write, lo, rs, inject, mixed; the four
