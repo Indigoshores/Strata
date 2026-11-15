@@ -366,16 +366,21 @@ func AuditConfig(configPath, repoRoot string) (*ConfigAuditReport, error) {
 	for _, ac := range argChecks {
 		got, exists := argMap[ac.flag]
 		pass := exists && got == ac.want
-		if ac.flag == "--mtp-q4" && exists && (got == "all" || got == "head") {
-			pass = true
+		if ac.flag == "--mtp-q4" {
+			if (exists && (got == "all" || got == "head")) || (argMap["--draft"] == "dflash2" && argMap["--draft-model"] != "") {
+				pass = true
+				if got == "" {
+					got = "dflash2:" + filepath.Base(argMap["--draft-model"])
+				}
+			}
 		}
-		if ac.flag == "--spec" && exists && (got == "5" || got == "6" || got == "7") {
+		if ac.flag == "--spec" && exists && (got == "5" || got == "6" || got == "7" || got == "8") {
 			pass = true
 		}
 		if ac.flag == "--ple-row-cache" && exists && (got == "1048576" || got == "2097152" || got == "4194304") {
 			pass = true
 		}
-		if ac.flag == "--conversation-cache-mib" && exists && (got == "512" || got == "1024" || got == "2048") {
+		if ac.flag == "--conversation-cache-mib" && exists && (got == "512" || got == "1024" || got == "2048" || got == "3072") {
 			pass = true
 		}
 		if ac.flag == "--prefill" && exists && (got == "8192" || got == "16384" || got == "18432" || got == "20480") {
