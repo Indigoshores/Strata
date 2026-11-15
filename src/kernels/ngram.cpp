@@ -19,6 +19,8 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -227,6 +229,70 @@ struct PleTable::Impl {
     float scale = 1.0f;               // the FP8 table's one scale
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
     void decode(const uint8_t* row, float* out160) const { fmt->dequant(row, scale, out160); }
+
+    struct DecodePool {
+        static constexpr size_t kWorkers = 7;
+        std::mutex mu;
+        std::condition_variable cv_work;
+        std::condition_variable cv_done;
+        std::function<void(size_t)> fn;
+        uint64_t gen = 0;
+        size_t active = 0;
+        bool stop = false;
+        std::thread threads[kWorkers];
+        bool started = false;
+
+        void ensure_started() {
+            if (started) return;
+            started = true;
+            for (size_t w = 0; w < kWorkers; ++w) {
+                threads[w] = std::thread([this, w] {
+                    uint64_t seen = 0;
+                    for (;;) {
+                        std::function<void(size_t)> task;
+                        {
+                            std::unique_lock<std::mutex> lk(mu);
+                            cv_work.wait(lk, [&] { return stop || gen != seen; });
+                            if (stop) return;
+                            seen = gen;
+                            task = fn;
+                        }
+                        task(w + 1);
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            if (--active == 0) cv_done.notify_one();
+                        }
+                    }
+                });
+            }
+        }
+        template <typename Fn>
+        void run(Fn&& f) {
+            ensure_started();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                fn = std::forward<Fn>(f);
+                active = kWorkers;
+                ++gen;
+            }
+            cv_work.notify_all();
+            f(0);
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&] { return active == 0; });
+            fn = nullptr;
+        }
+        ~DecodePool() {
+            if (!started) return;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            cv_work.notify_all();
+            for (size_t w = 0; w < kWorkers; ++w) {
+                if (threads[w].joinable()) threads[w].join();
+            }
+        }
+    } decode_pool;
 };
 
 PleTable::PleTable() : impl_(new Impl) {}
@@ -560,19 +626,13 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         const auto ticket = impl_->reader.issue(rows, n, raw_ptr);
         if (!impl_->reader.collect(ticket, err)) return false;
         const uint32_t rb = impl_->rb;
-        if (n >= 8192) {
-            constexpr size_t kWorkers = 4;
+        if (n >= 2048) {
+            constexpr size_t kWorkers = Impl::DecodePool::kWorkers + 1;
             const size_t chunk = (n + kWorkers - 1) / kWorkers;
-            std::thread workers[kWorkers - 1];
-            for (size_t w = 1; w < kWorkers; ++w) {
+            impl_->decode_pool.run([this, raw_ptr, out, rb, n, chunk](size_t w) {
                 const size_t b0 = w * chunk, b1 = std::min(n, b0 + chunk);
-                workers[w - 1] = std::thread([this, raw_ptr, out, rb, b0, b1] {
-                    for (size_t i = b0; i < b1; ++i) impl_->decode(raw_ptr + i * rb, out + i * PLE_HEAD_DIM);
-                });
-            }
-            const size_t b1_0 = std::min(n, chunk);
-            for (size_t i = 0; i < b1_0; ++i) impl_->decode(raw_ptr + i * rb, out + i * PLE_HEAD_DIM);
-            for (size_t w = 1; w < kWorkers; ++w) workers[w - 1].join();
+                for (size_t i = b0; i < b1; ++i) impl_->decode(raw_ptr + i * rb, out + i * PLE_HEAD_DIM);
+            });
         } else {
             for (size_t i = 0; i < n; ++i) impl_->decode(raw_ptr + i * rb, out + i * PLE_HEAD_DIM);
         }
@@ -611,7 +671,22 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     for (size_t w = 0; w < n; w += kWin) {
         if (w + kWin < n) hint(w + kWin, std::min(n, w + 2 * kWin));
         const size_t e = std::min(n, w + kWin);
-        for (size_t i = w; i < e; ++i) read_row(rows[i], out + i * PLE_HEAD_DIM);
+        if (e - w >= 1024 && impl_->data != nullptr) {
+            constexpr size_t kWorkers = Impl::DecodePool::kWorkers + 1;
+            const size_t span = e - w;
+            const size_t chunk = (span + kWorkers - 1) / kWorkers;
+            impl_->decode_pool.run([this, rows, out, w, e, chunk](size_t tid) {
+                const size_t b0 = w + tid * chunk, b1 = std::min(e, b0 + chunk);
+                for (size_t i = b0; i < b1; ++i) {
+                    const uint32_t r = rows[i];
+                    if (r < impl_->n_rows) impl_->decode(impl_->data + (size_t) r * impl_->rb, out + i * PLE_HEAD_DIM);
+                    else std::memset(out + i * PLE_HEAD_DIM, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                }
+            });
+            impl_->bytes_read += (uint64_t) span * impl_->rb;
+        } else {
+            for (size_t i = w; i < e; ++i) read_row(rows[i], out + i * PLE_HEAD_DIM);
+        }
     }
     return true;
 }

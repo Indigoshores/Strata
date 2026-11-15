@@ -67,7 +67,7 @@ inline int pick_bn(int64_t n, int n_expert) {
         return t == kTileRows || t == 2 * kTileRows ? t : 0;
     }();
     if (forced) return forced;
-    return (double) n / (n_expert > 0 ? n_expert : 1) >= kTileRows ? 2 * kTileRows : kTileRows;
+    return (double) n / (n_expert > 0 ? n_expert : 1) >= 20.0 ? 2 * kTileRows : kTileRows;
 }
 
 using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
@@ -87,7 +87,7 @@ __device__ __forceinline__ v8f wmma_f16(v16h a, v16h b, v8f c) {
 template <int BN, int NFB>
 __device__ __forceinline__ bool work_item(const Batch& b, const int32_t* ts, const int2* tiles, const int32_t* off, int w,
                                           int& fb, int& e, int& row0, int& nrows) {
-    static_assert(BN == kTileRows || BN == 2 * kTileRows, "one tile or a pair");
+    static_assert(BN == 16 || BN == 32 || BN == kTileRows || BN == 2 * kTileRows, "supported BN tile height");
     const int t0 = ts[b.e0];
     if (w >= (ts[b.e1] - t0) * NFB) return false;
     const int ti = t0 + w / NFB;
@@ -95,8 +95,10 @@ __device__ __forceinline__ bool work_item(const Batch& b, const int32_t* ts, con
     fb = w % NFB;
     e = tl.x;
     row0 = tl.y;
-    if (BN > kTileRows && ((t0 + w / NFB - ts[e]) & 1)) return false;
-    const int cap_rows = (BN > kTileRows && (ti + 1 < ts[e + 1])) ? BN : kTileRows;
+    if constexpr (BN > kTileRows) {
+        if ((ti - ts[e]) & 1) return false;
+    }
+    const int cap_rows = (BN > kTileRows && (ti + 1 < ts[e + 1])) ? BN : (BN < kTileRows ? BN : kTileRows);
     nrows = min(cap_rows, off[e + 1] - row0);
     return true;
 }
@@ -105,7 +107,8 @@ __device__ __forceinline__ bool work_item(const Batch& b, const int32_t* ts, con
 /// sub = kb * 4 + quarter, into LDS [sub][row] (stride BN + 1) - the B fragments' layout of the F16 WMMA.  A row past
 /// the item's end is zero.
 template <int BN> struct ActStage {
-    static constexpr int FETCH = BN * 8 / THREADS, STRIDE = BN + 1, BYTES = 2 * 4 * STRIDE * 16;
+    static constexpr int TOTAL_CHUNKS = BN * 8;
+    static constexpr int FETCH = (TOTAL_CHUNKS + THREADS - 1) / THREADS, STRIDE = BN + 1, BYTES = 2 * 4 * STRIDE * 16;
     const uint8_t* src[FETCH];
     int slot[FETCH], sub[FETCH];
     uint2 codes[FETCH];
@@ -114,10 +117,17 @@ template <int BN> struct ActStage {
     __device__ __forceinline__ void init(const uint8_t* base, size_t ld, const int* rows, int tid) {
 #pragma unroll
         for (int i = 0; i < FETCH; ++i) {
-            const int chunk = tid + i * THREADS, t = chunk >> 3, c = chunk & 7;
-            src[i] = rows[t] >= 0 ? base + (size_t) rows[t] * ld : nullptr;
-            slot[i] = c * STRIDE + t;
-            sub[i] = c;
+            const int chunk = tid + i * THREADS;
+            if (chunk < TOTAL_CHUNKS) {
+                const int t = chunk >> 3, c = chunk & 7;
+                src[i] = rows[t] >= 0 ? base + (size_t) rows[t] * ld : nullptr;
+                slot[i] = c * STRIDE + t;
+                sub[i] = c;
+            } else {
+                src[i] = nullptr;
+                slot[i] = -1;
+                sub[i] = 0;
+            }
         }
     }
     __device__ __forceinline__ void fetch(int s) {
@@ -136,6 +146,9 @@ template <int BN> struct ActStage {
     __device__ __forceinline__ void commit(uint4* s_act) const {
 #pragma unroll
         for (int i = 0; i < FETCH; ++i) {
+            if constexpr (TOTAL_CHUNKS % THREADS != 0) {
+                if (slot[i] < 0) continue;
+            }
             const uint32_t ws[2] = {codes[i].x, codes[i].y};
             __half2 h[4];
 #pragma unroll
@@ -189,32 +202,40 @@ __device__ __forceinline__ void gu_epilogue(const v8f (&acc)[BN / 16], uint8_t* 
 #pragma unroll
         for (int l = 0; l < 8; ++l) scratch[sub_lane * GU_EPI_STRIDE + 2 * l + half_id] = acc[j][l];
         __syncthreads();
-        if (tid < 32) {
-            const int t = tid >> 1, hh = tid & 1, r = j * 16 + t;
-            if (r < nrows) {
-                float hv[32];
-                float am = 0.0f;
+        // 256 threads = 16 tokens x 2 halves x 8 threads/half (4 features per thread)
+        const int t = tid >> 4;
+        const int hh = (tid >> 3) & 1;
+        const int sub = tid & 7;
+        const int r = j * 16 + t;
+        if (r < nrows) {
+            float hv[4];
+            float am = 0.0f;
 #pragma unroll
-                for (int f = 0; f < 32; ++f) {
-                    const int ft = 32 * hh + f;
-                    const int idx = (ft >> 4) * GU_EPI_PLANE + t * GU_EPI_STRIDE + (ft & 15);
-                    const float gt = base[idx], up = base[idx + 4 * GU_EPI_PLANE];
-                    hv[f] = gt / (1.0f + __expf(-gt)) * up;
-                    am = fmaxf(am, fabsf(hv[f]));
-                }
-                const float inv = am > 0.0f ? 127.0f / am : 0.0f;
-                uint8_t* o = out + (size_t) (row0 + r) * H_LD + (size_t) fb * AB;
-                uint32_t wd[8] = {};
-                int csum = 0;
+            for (int k = 0; k < 4; ++k) {
+                const int ft = 32 * hh + 4 * sub + k;
+                const int idx = (ft >> 4) * GU_EPI_PLANE + t * GU_EPI_STRIDE + (ft & 15);
+                const float gt = base[idx], up = base[idx + 4 * GU_EPI_PLANE];
+                hv[k] = gt / (1.0f + __expf(-gt)) * up;
+                am = fmaxf(am, fabsf(hv[k]));
+            }
+            am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+            am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+            am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+            const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+            uint32_t wd = 0;
+            int csum = 0;
 #pragma unroll
-                for (int f = 0; f < 32; ++f) {
-                    const int c = __float2int_rn(hv[f] * inv);
-                    csum += c;
-                    wd[f >> 2] |= (uint32_t) (uint8_t) (int8_t) c << (8 * (f & 3));
-                }
-                uint4* o4 = reinterpret_cast<uint4*>(o + 32 * hh);
-                o4[0] = make_uint4(wd[0], wd[1], wd[2], wd[3]);
-                o4[1] = make_uint4(wd[4], wd[5], wd[6], wd[7]);
+            for (int k = 0; k < 4; ++k) {
+                const int c = __float2int_rn(hv[k] * inv);
+                csum += c;
+                wd |= (uint32_t) (uint8_t) (int8_t) c << (8 * k);
+            }
+            csum += __shfl_xor_sync(0xffffffffu, csum, 4);
+            csum += __shfl_xor_sync(0xffffffffu, csum, 2);
+            csum += __shfl_xor_sync(0xffffffffu, csum, 1);
+            uint8_t* o = out + (size_t) (row0 + r) * H_LD + (size_t) fb * AB;
+            *reinterpret_cast<uint32_t*>(o + 32 * hh + 4 * sub) = wd;
+            if (sub == 0) {
                 *reinterpret_cast<float*>(o + 64 + 4 * hh) = am / 127.0f;
                 *reinterpret_cast<float*>(o + 72 + 4 * hh) = (float) csum;
             }
@@ -227,7 +248,10 @@ __device__ __forceinline__ void gu_epilogue(const v8f (&acc)[BN / 16], uint8_t* 
 /// consecutive FP32 rows per routed row into dm [routed row][2560].
 template <int BN>
 __device__ __forceinline__ void down_epilogue(const v8f (&acc)[BN / 16], uint8_t* lds, int tid, int live_tiles, int nrows, int row0,
-                                              int fb, float* __restrict__ dm, bool dm_f16 = false) {
+                                              int fb, float* __restrict__ dm, bool dm_f16 = false,
+                                              const int32_t* __restrict__ src = nullptr,
+                                              const float* __restrict__ rw_by_row = nullptr,
+                                              float* __restrict__ moe_accum = nullptr) {
     const int wave = tid >> 5, lane = tid & 31, sub_lane = lane & 15, half_id = lane >> 4;
     float* tile = reinterpret_cast<float*>(lds) + wave * 256;
     const int r0 = fb * ROWS + wave * 16;
@@ -242,11 +266,16 @@ __device__ __forceinline__ void down_epilogue(const v8f (&acc)[BN / 16], uint8_t
             const int flat = q * 32 + lane, t = j * 16 + (flat >> 4);
             if (t < nrows) {
                 const float fv = tile[flat];
+                if (moe_accum) {
+                    const int dst_t = src ? src[row0 + t] : 0;
+                    const float rw_val = rw_by_row ? rw_by_row[row0 + t] : 1.0f;
+                    atomicAdd(&moe_accum[(size_t) dst_t * 2560 + r0 + (flat & 15)], fv * rw_val);
+                } else if (dm) {
                 if (dm_f16) {
                     const float sv = isnan(fv) ? fv : fminf(fmaxf(fv, -65504.0f), 65504.0f);
                     reinterpret_cast<uint16_t*>(dm)[(size_t) (row0 + t) * 2560 + r0 + (flat & 15)] = __half_as_ushort(__float2half_rn(sv));
                 } else {
-                    dm[(size_t) (row0 + t) * 2560 + r0 + (flat & 15)] = fv;
+                    dm[(size_t) (row0 + t) * 2560 + r0 + (flat & 15)] = fv; }
                 }
             }
         }

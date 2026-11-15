@@ -72,6 +72,8 @@ void fused_gr_quantize_q4_0_from_q8_0(const uint8_t* q8, uint8_t* out, int64_t n
 /// Pre-quantize and cache (q8_down, q8_up) before graph capture so fused_gr_read_multi uses Q5_0/Q4_0 automatically.
 bool fused_gr_prepare_hc_dec(const uint8_t* q8_down, const uint8_t* q8_up, void* stream);
 void fused_gr_release_hc_dec(const uint8_t* q8_down, const uint8_t* q8_up);
+/// Pre-allocate per-device atomic-barrier workspace for the single-launch HcMix fused kernel before graph capture.
+bool fused_gr_hc_mix_prepare(void* stream = nullptr);
 
 /// Plan v0.3 P6: the same read for up to 8 tokens that share the weights (a verify window): the weights are read
 /// once for all of them.  `a[t]` is token t's arguments (its own R, pending write, lo, rs, inject, mixed; the four

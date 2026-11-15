@@ -532,8 +532,28 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   elseif(STRATA_ENABLE_HIP)
     # Keep Q8_K's multiply and magic-bias rounding as separate FP32 operations on HIP; contraction to an
     # FMA changes tie results. The embedding gather also relies on separately rounded operations.
+    # Also keep native_qsa / native_rope free of divergent FMA contractions for exact bit-parity.
     set_source_files_properties(src/kernels/cuda/elementwise.cu src/kernels/cuda/quantize_act.cu
+      src/kernels/cuda/native_qsa.cu src/kernels/cuda/native_rope.cu src/kernels/cuda/native_ple_postops.cu
       PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    # P1: Selective -ffast-math -fno-finite-math-only on compute/dequant HIP kernels (preserving NaN/Inf checks
+    # and keeping -ffast-math off rounding-exact elementwise.cu, quantize_act.cu, native_rope.cu, native_qsa.cu,
+    # native_ple_postops.cu, and native_moe.cu whose float4 combine contract requires exact IEEE addition order).
+    set_source_files_properties(
+      src/kernels/cuda/dequant_s2.cu src/kernels/cuda/s2_gemv.cu src/kernels/cuda/s_gemv.cu
+      src/kernels/cuda/s2_gemv_quads.cu src/kernels/cuda/s2_gemv_fast.cu src/kernels/cuda/router_top10.cu
+      src/kernels/cuda/s2_gemv_q8.cu src/kernels/cuda/s2_expert_grouped.cu src/kernels/cuda/shared_expert.cu
+      src/kernels/cuda/gr.cu src/kernels/cuda/qsa.cu src/kernels/cuda/bf16_gemv.cu
+      src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu src/kernels/cuda/native_gr_norm.cu
+      src/kernels/cuda/native_gdn.cu src/kernels/cuda/native_gr_postops.cu
+      src/kernels/cuda/native_router.cu src/kernels/cuda/native_gdn_preprocess.cu
+      src/kernels/cuda/native_flash_attn.cu
+      src/kernels/cuda/native_qsa_indexer.cu src/kernels/cuda/native_qsa_score.cu
+      src/kernels/cuda/ple.cu src/kernels/cuda/kv_q8.cu src/kernels/cuda/kv_stream.cu src/kernels/cuda/kv_q4.cu
+      src/kernels/cuda/cvec.cu src/kernels/cuda/qsa_decode_attn.cu
+      src/kernels/cuda/qsa_prompt_attn.cu src/kernels/cuda/dequant_bf16.cu
+      src/kernels/cuda/qsa_select.cu src/kernels/cuda/iq_kernels.cu
+      PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_HIP_GFX906}>,,-ffast-math;-fno-finite-math-only>")
   endif()
 
   set(STRATA_ORACLE_SOURCE_DIR "" CACHE PATH "Pinned llama.cpp source for independent CUDA parity tests")
@@ -756,6 +776,17 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(hip_q2_zero PRIVATE strata_kernels strata_hip_runtime)
     add_test(NAME hip_q2_zero COMMAND hip_q2_zero)
     list(APPEND _strata_hip_tests hip_q2_zero)
+    add_executable(hip_qsa_nr_parity src/prefill/qsa_nr_parity.cu)
+    target_link_libraries(hip_qsa_nr_parity PRIVATE strata_prefill strata_hip_runtime)
+    add_test(NAME hip_qsa_nr_parity COMMAND hip_qsa_nr_parity)
+    set_tests_properties(hip_qsa_nr_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    list(APPEND _strata_hip_tests hip_qsa_nr_parity)
+    add_executable(hip_pf_cover_test src/prefill/pf_cover_test.cu)
+    target_include_directories(hip_pf_cover_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill)
+    target_link_libraries(hip_pf_cover_test PRIVATE strata_prefill strata_hip_runtime)
+    add_test(NAME hip_pf_cover_test COMMAND hip_pf_cover_test)
+    set_tests_properties(hip_pf_cover_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+    list(APPEND _strata_hip_tests hip_pf_cover_test)
     add_executable(hip_expert_cache_staging tests/hip/expert_cache_staging.cpp)
     target_link_libraries(hip_expert_cache_staging PRIVATE strata_engine)
     add_test(NAME hip_expert_cache_staging COMMAND hip_expert_cache_staging)
@@ -1810,6 +1841,7 @@ if(STRATA_NATIVE_EXPERTS)
       PRIVATE "${_strata_gg}/include" "${_strata_gg}/src" "${_strata_mmq}"
       PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_definitions(strata_mmq PRIVATE GGML_USE_HIP=1)
+    target_compile_options(strata_mmq PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-fno-math-errno -freciprocal-math -fno-signed-zeros -fno-trapping-math>)
     if(STRATA_MMQ_KQUANTS)
       target_compile_definitions(strata_mmq PRIVATE STRATA_MMQ_KQUANTS=1)
     endif()

@@ -24,7 +24,8 @@ inline constexpr int kVerifyMaxT = 8;
 /// `history` is NOT written, but with `commit` (one token): it then keeps the token, as gdn_conv_commit.  Bitwise
 /// `fused_gdn_conv_l2` per token.
 void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
-                       int qk_heads, float eps, int n_tok, void* stream, int t_begin = 0, bool commit = false);
+                       int qk_heads, float eps, int n_tok, void* stream, int t_begin = 0, bool commit = false,
+                       const int32_t* tree_parent = nullptr);
 /// history <- the last 3 entries of [history | qkv_0 .. qkv_{n-1}], n = *n_keep (0 leaves it as it was).
 void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, void* stream);
 /// alpha/beta for T columns of x (T, n_embd): gate (T, h_v), beta (T, h_v).  Bitwise `fused_gdn_ab` per column.
@@ -32,7 +33,7 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
 void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
                        float eps, int n_tok, int t_begin, bool commit, const float* x, const uint16_t* w_alpha,
                        const uint16_t* w_beta, const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd,
-                       int h_v, void* stream);
+                       int h_v, void* stream, const int32_t* tree_parent = nullptr);
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream);
 /// The recurrence + output norm for T tokens (h = (T, conv_channels) as q|k|v, gate/beta (T, h_v), z/y
@@ -205,5 +206,21 @@ void compact_tree_gdn_layers(float* qkv, float* h, float* gate, float* beta, int
                              const int32_t* accepted_slots, int n_keep, void* stream);
 void compact_tree_qsa_indexer(float* idx_raw, int ID, int MT, int n_layers, const int32_t* accepted_slots, int n_keep,
                               void* stream);
+
+void qsa_tree_remap_sel(int32_t* sel, const int32_t* step, const int32_t* kv_step, const int32_t* tree_parent,
+                        int n_rows, int tb, int64_t cap, void* stream);
+void ple_tree_restore_hist(float* hist, const float* hist_snap, const int32_t* tree_parent, int slot, int64_t stride,
+                           void* stream);
+void copy_qsa_kv_cell_q8(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
+                         const int32_t* page_table, int64_t dst_pos, int64_t src_pos,
+                         int kv_heads, int head_dim, int page_size, void* stream,
+                         int8_t* hk_q = nullptr, int8_t* hv_q = nullptr,
+                         uint16_t* hk_scale = nullptr, uint16_t* hv_scale = nullptr);
+void copy_qsa_kv_cell_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table,
+                         int64_t dst_pos, int64_t src_pos, int kv_heads, int head_dim, int page_size,
+                         void* stream, uint8_t* hk_q4 = nullptr, uint8_t* hv_q4 = nullptr);
+void copy_qsa_kv_cell_f16(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table,
+                          int64_t dst_pos, int64_t src_pos, int kv_heads, int head_dim, int page_size,
+                          void* stream, uint16_t* hk_pool = nullptr, uint16_t* hv_pool = nullptr);
 
 }  // namespace strata::kernels

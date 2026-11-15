@@ -26,7 +26,7 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
             {"STRATA_GDN_CONVL2", "1"},
             {"STRATA_GDN_NOY", "1"},
             {"STRATA_CVEC_FUSE", "1"},
-            {"STRATA_DEQUANT_WIDE", "1"},
+
         };
         return t;
     }
@@ -42,6 +42,7 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         {"STRATA_GDN_NOY", "1"},         // no dead FP32 store of the norm (stream A)
         {"STRATA_CVEC_FUSE", "1"},       // a steered layer's write, control vector and next norm in one pass (S23)
         {"STRATA_HCD_EXACT", "1"},       // the HC down GEMM in hipBLASLt solution 1176's k order: 64K +1.8% (stream S)
+        {"STRATA_PF_GEMM_Q8", "1"},      // GFX1151 prefill GEMM Q8 path (Wave 1)
         {"STRATA_PF_PAD", "1"},          // padded GEMM row strides (acts with STRATA_PF_GEMM; inert without it) (S23)
         {"STRATA_DEQUANT_WIDE", "1"},    // coalesced 16-byte uint4 wide dequantization for Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS (bitwise exact)
         {"STRATA_TOPK_REG_MIN_BLOCKS", "4096"},   // the register top-k from 16K cells, not 28K: same ids; per 2,048 queries the ref takes 1.0 / 2.4 / 3.9 ms at 16K / 20K / 24K cells, the scan 0.87 / 0.93 / 1.00
@@ -67,6 +68,7 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
 #endif
 
         {"STRATA_GDN_CHUNKED", "1"},     // chunked DeltaNet recurrence on gfx11 matrix cores (Gufo #758 29e900c9)
+        {"STRATA_GDN_CHUNKED_MIN_T", "64"}, // minimum chunk length for chunked DeltaNet recurrence (Wave 1)
         {"STRATA_WDDM_FLUSH", "0"},      // Pass 5B.4: 0 avoids unnecessary synchronous WDDM flush overhead
         {"STRATA_MOE_MAX_BM", "64"},     // Pass 5B.4: grouped MoE max block multiple
         {"STRATA_FUSE_HITS", "1"},       // graph fusion: fuse hits
@@ -77,7 +79,7 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         {"STRATA_CKPT_POOL", "1"},       // reuse conversation checkpoint vector buffers
         {"STRATA_PF_SWITCH_MIN_T", "16"}, // warmup WMMA GEMM / hipBLASLt plans for chunked prefill (including T=31 tail chunk)
 
-        {"STRATA_PF_FUSED", "1"},        // zero-sync GPU fused experts prefill
+
         {"STRATA_PF_F16", "1"},          // FP16 WMMA matrix-core experts prefill (-25.0% MoE wall time on gfx1151, 105/105 parity)
         {"STRATA_REFILL_PARTS", "1"},    // eliminate CPU staging buffer assembly during refill
         {"STRATA_EAGER_PARK", "1"},      // eager background conversation parking

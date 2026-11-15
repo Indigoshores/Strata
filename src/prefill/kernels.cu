@@ -1897,34 +1897,100 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
     selected_sum = fmaxf(warp_sum(selected_sum), 6.103515625e-5f);
     if (lane < 10) wout[t * 10 + lane] = selected / selected_sum;
 }
+__device__ __forceinline__ void prune_token_tail(
+    int32_t* __restrict__ ids_t, float* __restrict__ w_t, float min_p, float top_p, int min_k) {
+    float orig_sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 10; ++k) orig_sum += w_t[k];
+    if (orig_sum <= 0.0f) return;
+    const float w0 = w_t[0];
+    const float thresh = (min_p < 0.0f) ? ((-min_p) * w0) : min_p;
+    const float mass_cap = (top_p > 0.0f) ? (top_p * orig_sum) : 0.0f;
+    float kept_sum = 0.0f;
+    float cum_before = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 10; ++k) {
+        const float wk = w_t[k];
+        const bool drop_rel = (thresh > 0.0f) && (wk < thresh);
+        const bool drop_top_p = (top_p > 0.0f) && (cum_before >= mass_cap);
+        if (k >= min_k && (drop_rel || drop_top_p)) {
+            ids_t[k] = -1;
+            w_t[k] = 0.0f;
+        } else {
+            kept_sum += wk;
+        }
+        cum_before += wk;
+    }
+    if (kept_sum > 0.0f && kept_sum < orig_sum) {
+        const float scale = orig_sum / fmaxf(kept_sum, 1e-12f);
+#pragma unroll
+        for (int k = 0; k < 10; ++k) {
+            if (ids_t[k] >= 0) w_t[k] *= scale;
+        }
+    }
+}
 __global__ void router_tail_prune_kernel(int32_t* __restrict__ ids, float* __restrict__ w,
-                                         int64_t T, int64_t c0, int64_t n_total, float min_p) {
+                                         int64_t T, int64_t c0, int64_t n_total, float min_p, float top_p, int min_k) {
     const int64_t t = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= T) return;
     const int64_t pos = c0 + t;
-    if (n_total > 16 && pos < n_total - 16) {
-        const float w0 = w[t * 10 + 0];
-        const float thresh = (min_p < 0.0f) ? ((-min_p) * w0) : min_p;
-        float orig_sum = w0 + w[t * 10 + 1]; // top-2 (rank 0 & 1) are always preserved
-        float kept_sum = orig_sum;
+    if (n_total > 64 && pos < n_total - 64) {
+        prune_token_tail(ids + t * 10, w + t * 10, min_p, top_p, min_k);
+    }
+}
+__launch_bounds__(256)
+__global__ void router_tail_singleton_prune_kernel(
+    int32_t* __restrict__ ids, float* __restrict__ w, int64_t T, int64_t c0, int64_t n_total,
+    float min_p, float top_p, int min_k, int singleton_max_cnt, float singleton_max_w) {
+    __shared__ int sh_hist[512];
+    for (int e = threadIdx.x; e < 512; e += 256) sh_hist[e] = 0;
+    __syncthreads();
+    for (int64_t t = threadIdx.x; t < T; t += 256) {
+        int32_t* ids_t = ids + t * 10;
+        float* w_t = w + t * 10;
+        const int64_t pos = c0 + t;
+        const bool terminal = !(n_total > 64 && pos < n_total - 64);
+        if (!terminal) {
+            prune_token_tail(ids_t, w_t, min_p, top_p, min_k);
+        }
 #pragma unroll
-        for (int k = 2; k < 10; ++k) {
-            const float wk = w[t * 10 + k];
-            orig_sum += wk;
-            if (wk < thresh) {
-                ids[t * 10 + k] = -1;
-                w[t * 10 + k] = 0.0f;
-            } else {
-                kept_sum += wk;
+        for (int k = 0; k < 10; ++k) {
+            const int e = ids_t[k];
+            if ((unsigned) e < 512u) {
+                const bool pin = terminal || (k < min_k) || (w_t[k] >= singleton_max_w);
+                atomicAdd(&sh_hist[e], pin ? 16 : 1);
             }
         }
-        if (kept_sum > 0.0f && kept_sum < orig_sum) {
+    }
+    __syncthreads();
+    for (int64_t t = threadIdx.x; t < T; t += 256) {
+        const int64_t pos = c0 + t;
+        if (!(n_total > 64 && pos < n_total - 64)) continue;
+        int32_t* ids_t = ids + t * 10;
+        float* w_t = w + t * 10;
+        float orig_sum = 0.0f;
+        float kept_sum = 0.0f;
+        bool dropped = false;
+#pragma unroll
+        for (int k = 0; k < 10; ++k) {
+            const int e = ids_t[k];
+            const float wk = w_t[k];
+            if (e >= 0) {
+                orig_sum += wk;
+                if (k >= min_k && (unsigned) e < 512u && sh_hist[e] <= singleton_max_cnt) {
+                    ids_t[k] = -1;
+                    w_t[k] = 0.0f;
+                    dropped = true;
+                } else {
+                    kept_sum += wk;
+                }
+            }
+        }
+        if (dropped && kept_sum > 0.0f) {
             const float scale = orig_sum / fmaxf(kept_sum, 1e-12f);
 #pragma unroll
             for (int k = 0; k < 10; ++k) {
-                if (ids[t * 10 + k] >= 0) {
-                    w[t * 10 + k] *= scale;
-                }
+                if (ids_t[k] >= 0) w_t[k] *= scale;
             }
         }
     }
@@ -2163,6 +2229,9 @@ __global__ void __launch_bounds__(256) moe_combine_f16_write_norm_rs_kernel(
 
 // ---------------------------------------------------------------- QSA helpers
 __global__ void rms_rows_kernel(float* __restrict__ x, const float* __restrict__ w, int64_t cols, int64_t ld, float eps) {
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma STDC FP_CONTRACT OFF
+#endif
     __shared__ float sh[32];
     float* r = x + (int64_t) blockIdx.x * ld;
     float ss = 0.0f;
@@ -2179,6 +2248,9 @@ __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, i
                             float theta_scale, float freq_scale, float corr_low, float corr_high,
                             float ext_factor, float mscale, const int32_t* __restrict__ mtab,
                             strata::kernels::RopeTab rt) {
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma STDC FP_CONTRACT OFF
+#endif
     const int64_t row = blockIdx.x;             // t * heads + h
     const int pair = threadIdx.x;               // 0..31
     const int64_t t = row / heads, h = row % heads;
@@ -2194,6 +2266,54 @@ __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, i
     const float a = p[pair], b = p[pair + 32];
     p[pair] = a * c - b * s;
     p[pair + 32] = a * s + b * c;
+}
+// STRATA_QSA_FUSE_NR (default on, =0 runs the chain below as before): rms_rows_kernel + rope_kernel (+ split_q_kernel for
+// the query) in ONE pass over a head's row.  The same arithmetic in the same order as the pair: the sum of squares goes
+// through the same block_sum, the scaled value is (s * x) * w as a float (the pair stored it and reloaded it), and a
+// rotated pair is rotated with rope_kernel's own expressions.  What changes is the traffic: the q chain read and wrote
+// the 24 heads' rows four times (split, norm read, norm write, rope read/write), this reads the source once and writes
+// the result once, and the rope runs in the block that already holds the row instead of 32-thread blocks.
+// Idea: halo-box/strix-llama.cpp #213 ("fused RMS norm + multi-section RoPE", MIT, The ggml authors); the kernel is ours.
+// in[t * in_ts + h * in_hs + d] -> out[t * out_ts + h * dim + d]; in and out may be the same buffer (a block reads its whole
+// row before it writes).  dim <= 256 and >= 64; the first 64 dims are rotated (pair, pair + 32).
+template <bool TAB>
+__global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int64_t in_ts, int64_t in_hs, float* out,
+                                                            int64_t out_ts, const float* __restrict__ w, int64_t heads,
+                                                            int64_t dim, float eps, int64_t pos0, float theta_scale,
+                                                            float freq_scale, float corr_low, float corr_high,
+                                                            float ext_factor, float mscale, const int32_t* __restrict__ mtab,
+                                                            strata::kernels::RopeTab rt) {
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+    __shared__ float sh[32];
+    __shared__ float sv[256];
+    const int64_t row = blockIdx.x;             // t * heads + h
+    const int64_t t = row / heads, h = row % heads;
+    const int tid = threadIdx.x;
+    const float x = tid < dim ? in[t * in_ts + h * in_hs + tid] : 0.0f;
+    float ss = 0.0f;
+    ss += x * x;                                // rms_rows_kernel: ss += r[c] * r[c], one column a thread (dim <= 256)
+    const float sc = rsqrtf(block_sum(ss, sh) / (float) dim + eps);
+    if (tid < dim) sv[tid] = sc * x * w[tid];
+    __syncthreads();
+    float* o = out + t * out_ts + h * dim;
+    if (tid < 32) {                             // rope_kernel: one thread a (pair, pair + 32)
+        const int pair = tid;
+        float c, s;
+        if (!(TAB && strata::kernels::rope_tab_cs(rt, strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c,
+                                                  s))) {
+            const float theta_extrap =
+                (float) strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
+            strata::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
+                                               pair, c, s);
+        }
+        const float a = sv[pair], b = sv[pair + 32];
+        o[pair] = a * c - b * s;
+        o[pair + 32] = a * s + b * c;
+    } else if (tid >= 64 && tid < dim) {
+        o[tid] = sv[tid];
+    }
 }
 __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -2369,11 +2489,15 @@ __global__ void __launch_bounds__(256) gr_upmix_q8_0_kernel(const uint16_t* __re
         const int rr = i / (LR / 8), q = i % (LR / 8);
         const int c = rr / UM_D, dd = rr % UM_D;
         const uint8_t* blk = wu_q8 + (size_t) (c * N + d0 + dd) * row_bytes + (size_t) (q >> 2) * 34;
-        const float d_scale = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
-        const uint8_t* qs = blk + 2 + 8 * (q & 3);
+        const float d_scale = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(blk)));
+        const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk + 2 + 8 * (q & 3));
         __align__(16) uint16_t out8[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) out8[j] = bf(d_scale * (float) (int8_t) qs[j]);
+        for (int j = 0; j < 4; ++j) {
+            const uint16_t v = q16[j];
+            out8[2 * j + 0] = bf(d_scale * (float) (int8_t) v);
+            out8[2 * j + 1] = bf(d_scale * (float) (((int16_t) v) >> 8));
+        }
         *reinterpret_cast<uint4*>(&sB[rr][8 * q]) = *reinterpret_cast<const uint4*>(out8);
     }
     __syncthreads();
@@ -2837,9 +2961,58 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
         strata::kernels::router_top10(logits, (int) T, (int) n_expert, 10, ids, weights, stream);
     check("route");
 }
-void router_tail_prune(int32_t* ids, float* w, int64_t T, int64_t c0, int64_t n_total, float min_p, void* stream) {
-    if (T <= 0 || min_p == 0.0f) return;
-    router_tail_prune_kernel<<<blocks_for(T), 256, 0, (cudaStream_t) stream>>>(ids, w, T, c0, n_total, min_p);
+void router_tail_prune(int32_t* ids, float* w, int64_t T, int64_t c0, int64_t n_total, float min_p, void* stream,
+                       int layer, bool is_tap) {
+    static const float base_top_p = [] {
+        const char* e = std::getenv("STRATA_PF_TOP_P");
+        return e && e[0] ? (float) std::atof(e) : 0.0f;
+    }();
+    static const bool adapt_layers = [] {
+        const char* e = std::getenv("STRATA_PF_ADAPT_LAYERS");
+        return e && e[0] == '1';
+    }();
+    static const int interior_min_k = [] {
+        const char* e = std::getenv("STRATA_PF_INTERIOR_MIN_K");
+        const int k = e && e[0] ? std::atoi(e) : 3;
+        return k < 2 ? 2 : (k > 10 ? 10 : k);
+    }();
+    static const int singleton_max_cnt = [] {
+        const char* e = std::getenv("STRATA_PF_SINGLETON_MAX_CNT");
+        return e && e[0] ? std::atoi(e) : 0;
+    }();
+    static const int64_t singleton_max_t = [] {
+        const char* e = std::getenv("STRATA_PF_SINGLETON_MAX_T");
+        return e && e[0] ? (int64_t) std::atoll(e) : (int64_t) 1536;
+    }();
+    static const float singleton_max_w = [] {
+        const char* e = std::getenv("STRATA_PF_SINGLETON_MAX_W");
+        return e && e[0] ? (float) std::atof(e) : 0.15f;
+    }();
+    if (T <= 0 || (min_p == 0.0f && base_top_p <= 0.0f && singleton_max_cnt <= 0)) return;
+    float eff_min_p = min_p;
+    float eff_top_p = base_top_p;
+    int eff_min_k = 2;
+    bool allow_singleton = (singleton_max_cnt > 0 && T <= singleton_max_t);
+    if (is_tap) {
+        eff_min_k = 7;
+        eff_top_p = 0.0f;
+        allow_singleton = false;
+    } else if (adapt_layers && layer >= 0) {
+        if (layer < 4 || layer >= 44) {
+            eff_min_k = 6;
+            if (eff_top_p > 0.0f && eff_top_p < 0.94f) eff_top_p = 0.94f;
+            allow_singleton = false;
+        } else {
+            eff_min_k = interior_min_k;
+        }
+    }
+    if (allow_singleton && !is_tap && layer >= 4 && layer < 44) {
+        router_tail_singleton_prune_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
+            ids, w, T, c0, n_total, eff_min_p, eff_top_p, eff_min_k, singleton_max_cnt, singleton_max_w);
+    } else {
+        router_tail_prune_kernel<<<blocks_for(T), 256, 0, (cudaStream_t) stream>>>(
+            ids, w, T, c0, n_total, eff_min_p, eff_top_p, eff_min_k);
+    }
     check("router_tail_prune");
 }
 void moe_init_bo(float* bo, const float* shared, const float* sg, int64_t T, void* stream) {
@@ -3068,6 +3241,31 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
             x, heads, dim, ld, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
             strata::kernels::mrope_table(), rt);
     check("rope");
+}
+void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
+                   int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
+                   void* stream) {
+    if (T <= 0) return;
+    if (dim < 64 || dim > 256) {
+        std::fprintf(stderr, "prefill rms_rope_rows: dim %lld is outside 64..256\n", (long long) dim);
+        std::exit(1);
+    }
+    if (const char* why = strata::kernels::rope_scaling_invalid(scaling)) {
+        std::fprintf(stderr, "prefill rope: invalid rope scaling: %s\n", why);
+        std::exit(1);
+    }
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
+    const strata::kernels::RopeKernelArgs k = scaling.kernel_args(64);
+    const strata::kernels::RopeTab rt = strata::kernels::rope_table_for(scaling);
+    if (rt.cos != nullptr)
+        rms_rope_rows_kernel<true><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
+            in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+            k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+    else
+        rms_rope_rows_kernel<false><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
+            in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+            k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+    check("rms_rope_rows");
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
     split_q_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);
