@@ -932,12 +932,19 @@ __global__ void f16_to_bf16_kernel(const __half* __restrict__ in, uint16_t* __re
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = (uint16_t) (__float_as_uint(__half2float(in[i])) >> 16);   // exact: the value was a BF16
 }
+// strata_pf_gemm_bf16_smalln declared in wmma_gemm.h
+
 void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                 float beta, int64_t ldx, bool x_f16) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
     if (ldx <= K) ldx = 0;
 #ifdef STRATA_USE_HIP
+    if (!f16_io_ && !x_f16 && T >= 16 && T <= 2560 && N >= 1 && N <= 512 && K >= 64 && K % 64 == 0 &&
+        (beta == 0.0f || beta == 1.0f) &&
+        strata_pf_gemm_bf16_smalln(X, ldx, W, Y, T, N, K, ldy, beta, stream_)) {
+        return;
+    }
     // #313 (opt-in STRATA_WMMA_GEMM=1; STRATA_WMMA_BF16=0 excludes bf16): RDNA3 / RDNA3.5 WMMA dense GEMM, before
     // hipBLASLt; it returns false for shapes it does not take (and off gfx11) and this falls through
     static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
@@ -1273,7 +1280,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     static const bool pf_q8 = [] { const char* v = std::getenv("STRATA_PF_GEMM_Q8"); return v && v[0] == '1'; }();
     static const int64_t pf_q8_max_t = [] {
         const char* v = std::getenv("STRATA_PF_GEMM_Q8_MAX_T");
-        return v && v[0] != '\0' ? (int64_t) std::atoll(v) : (int64_t) 512;
+        return v && v[0] != '\0' ? (int64_t) std::atoll(v) : (int64_t) 2560;
     }();
     if (pf_q8 && pf_on && ggml_type == 8 && T >= pf_min_t && T >= 16 && T <= pf_q8_max_t && N >= 512 && K % 64 == 0 &&
         strata_pf_gemm_q8_0_ld(X, ldx > 0 ? ldx : K, W_blocks, Y, T, N, K, ldy, beta, stream_)) {

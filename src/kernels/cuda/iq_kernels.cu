@@ -4722,7 +4722,11 @@ __device__ __forceinline__ void lds_stage_contiguous_q8_1(int4* __restrict__ s_u
 // 16-lane sub-warps compute gate+up together in 2 passes (2x fewer LDS reads vs 4-pass native_gu_fused_kernel),
 // int4-aligned planar LDS staging (ds_read_b128 instead of 8x ds_read_b32), and register-file DPP reduction.
 template<int TG, int RB = 32>
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(256, 2) __attribute__((amdgpu_waves_per_eu(8, 16))) native_gu_fused_sub16_kernel(
+#else
 __global__ void __launch_bounds__(256, 2) native_gu_fused_sub16_kernel(
+#endif
     const unsigned long long* __restrict__ grp_ptr,
     const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups,
@@ -4871,7 +4875,11 @@ __global__ void __launch_bounds__(256, 2) native_gu_fused_sub16_kernel(
 // 32 sub-warps of 8 lanes x 2 rows = 64 rows/CTA in 1 pass (vs 4 passes & 75% idle lanes in native_down_lds_kernel),
 // int4-aligned planar LDS staging (ds_read_b64) + row_dot_40_sub8 addition tree + register-file DPP reduction.
 template<int TD, int RB_D = 64>
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(256, 2) __attribute__((amdgpu_waves_per_eu(8, 16))) native_down_lds_sub8_kernel(
+#else
 __global__ void __launch_bounds__(256, 2) native_down_lds_sub8_kernel(
+#endif
     const unsigned long long* __restrict__ grp_ptr,
     const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups,
@@ -5013,7 +5021,11 @@ __global__ void __launch_bounds__(256, 2) native_down_lds_sub8_kernel(
 // EXP_MODE=8 sub-16 LDS down kernel for TD == 8 (Q8_0), n_ff == 640 (K = 80 -> 5 full iterations/lane):
 // 16 sub-warps of 16 lanes x 4 rows = 64 rows/CTA in 1 pass, aligned int2 LDS reads + DPP reduction.
 template<int TD>
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(256, 2) __attribute__((amdgpu_waves_per_eu(8, 16))) native_down_lds_sub16_kernel(
+#else
 __global__ void __launch_bounds__(256, 2) native_down_lds_sub16_kernel(
+#endif
     const unsigned long long* __restrict__ grp_ptr,
     const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups,
@@ -5366,13 +5378,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                           L.n_ff % 32 == 0;
     if (fused_gu && g_exp_phase != 2) {
         if (exp8_sub16_on() && L.n_embd == 32 * ED_XB) {
-            if (L.n_ff % 64 == 0) {
+            // IQ4_XS (gu_type == 23) stays on RB=32 for all gy (including verify T=5..8, gy=50..80) to halve passes/CTA and double CTA occupancy.
+            if (L.n_ff % 64 == 0 && gy > 30 && L.gu_type != 23) {
                 const dim3 gl((unsigned) (L.n_ff / 64), (unsigned) gy);
                 switch (L.gu_type) {
                     case 16: native_gu_fused_sub16_kernel<16, 64><<<gl, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
                     case 18: native_gu_fused_sub16_kernel<18, 64><<<gl, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
                     case 21: native_gu_fused_sub16_kernel<21, 64><<<gl, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-                    case 23: native_gu_fused_sub16_kernel<23, 64><<<gl, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+                    // case 23 intentionally omitted: IQ4_XS always uses RB=32 below.
                     default: native_gu_fused_sub16_kernel<22, 64><<<gl, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
                 }
             } else {

@@ -26,6 +26,7 @@
 #include <cfloat>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace strata::kernels {
@@ -36,6 +37,30 @@ __device__ __forceinline__ float warp_sum(float value) {
     for (int mask = 16; mask; mask >>= 1) value += __shfl_xor_sync(0xffffffffu, value, mask, 32);
     return value;
 }
+__device__ __forceinline__ float finish_top10_weights(
+    int lane, float selected, float selected_sum, int32_t* ids, int expert0, float rel_min_p, int min_k, float top_p) {
+    if (rel_min_p > 0.0f || top_p > 0.0f) {
+        __syncwarp();
+        const float w0 = __shfl_sync(0xffffffffu, selected, 0);
+        const float p_norm = (lane < 10) ? (selected / selected_sum) : 0.0f;
+        float cum = p_norm;
+#pragma unroll
+        for (int off = 1; off < 16; off <<= 1) {
+            const float prev = __shfl_up_sync(0xffffffffu, cum, off, 32);
+            if (lane >= off) cum += prev;
+        }
+        const float cum_before = cum - p_norm;
+        const bool drop_rel = (rel_min_p > 0.0f) && (selected < rel_min_p * w0);
+        const bool drop_top_p = (top_p > 0.0f) && (cum_before >= top_p);
+        if (lane >= min_k && lane < 10 && (drop_rel || drop_top_p)) {
+            selected = 0.0f;
+            ids[lane] = expert0;
+        }
+        selected_sum = max(warp_sum(selected), 6.103515625e-5f);
+        return selected / selected_sum;
+    }
+    return selected * (1.0f / selected_sum);
+}
 __device__ __forceinline__ float warp_max(float value) {
 #pragma unroll
     for (int mask = 16; mask; mask >>= 1) value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, mask, 32));
@@ -43,7 +68,7 @@ __device__ __forceinline__ float warp_max(float value) {
 }
 __launch_bounds__(256, 1)
 __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ ids,
-                      float* __restrict__ weights) {
+                      float* __restrict__ weights, float rel_min_p, int min_k, float top_p) {
     // Preserve the pinned 32x8 block geometry; only row zero is active here.
     // blockIdx.x = the token (a multi-token launch; 0 for the single one)
     logits += (size_t) blockIdx.x * 512; ids += (size_t) blockIdx.x * 10; weights += (size_t) blockIdx.x * 10;
@@ -69,7 +94,7 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
         values[i] *= reciprocal;
         if (__isnanf(values[i])) values[i] = -FLT_MAX;
     }
-    float selected = 0.0f, selected_sum = 0.0f;
+    float selected = 0.0f, selected_sum = 0.0f; int expert0 = 0; (void) expert0;
     for (int rank = 0; rank < 10; ++rank) {
         float best = values[0];
         int expert = lane;
@@ -90,15 +115,17 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
             // Multiple selected experts in one lane add in selection order.
             selected_sum += best;
         }
-        if (rank == lane) selected = best;
+        if (rank == 0) expert0 = expert; if (rank == lane) selected = best;
     }
     selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
     const float inverse_selected_sum = 1.0f / selected_sum;
-    if (lane < 10) weights[lane] = selected * inverse_selected_sum;
+    (void) inverse_selected_sum;
+    const float w_out = finish_top10_weights(lane, selected, selected_sum, ids, expert0, rel_min_p, min_k, top_p);
+    if (lane < 10) weights[lane] = w_out;
 }
 __launch_bounds__(256, 1)
 __global__ void route_multi(const float* __restrict__ logits, int32_t* __restrict__ ids,
-                            float* __restrict__ weights, int n_tok) {
+                            float* __restrict__ weights, int n_tok, float rel_min_p, int min_k, float top_p) {
     const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
     if (tk >= n_tok) return;
     logits += (size_t) tk * 512; ids += (size_t) tk * 10; weights += (size_t) tk * 10;
@@ -123,7 +150,7 @@ __global__ void route_multi(const float* __restrict__ logits, int32_t* __restric
         values[i] *= reciprocal;
         if (__isnanf(values[i])) values[i] = -FLT_MAX;
     }
-    float selected = 0.0f, selected_sum = 0.0f;
+    float selected = 0.0f, selected_sum = 0.0f; int expert0 = 0; (void) expert0;
     for (int rank = 0; rank < 10; ++rank) {
         float best = values[0];
         int expert = lane;
@@ -142,11 +169,13 @@ __global__ void route_multi(const float* __restrict__ logits, int32_t* __restric
             ids[rank] = expert;
             selected_sum += best;
         }
-        if (rank == lane) selected = best;
+        if (rank == 0) expert0 = expert; if (rank == lane) selected = best;
     }
     selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
     const float inverse_selected_sum = 1.0f / selected_sum;
-    if (lane < 10) weights[lane] = selected * inverse_selected_sum;
+    (void) inverse_selected_sum;
+    const float w_out = finish_top10_weights(lane, selected, selected_sum, ids, expert0, rel_min_p, min_k, top_p);
+    if (lane < 10) weights[lane] = w_out;
 }
 // The same contract for other (experts, top-k) shapes - Qwen3.6-35B-A3B's 256 / 8 - one warp per token, n_tok tokens
 // (8 per block).  The 512 / 10 path keeps its own kernels above (the Flash-Next bits), this template is only used
@@ -180,7 +209,7 @@ __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict
         values[i] *= reciprocal;
         if (__isnanf(values[i])) values[i] = -FLT_MAX;
     }
-    float selected = 0.0f, selected_sum = 0.0f;
+    float selected = 0.0f, selected_sum = 0.0f; int expert0 = 0; (void) expert0;
     for (int rank = 0; rank < K; ++rank) {
         float best = values[0];
         int expert = lane;
@@ -199,7 +228,7 @@ __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict
             ids[rank] = expert;
             selected_sum += best;
         }
-        if (rank == lane) selected = best;
+        if (rank == 0) expert0 = expert; if (rank == lane) selected = best;
     }
     selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
     const float inverse_selected_sum = 1.0f / selected_sum;
@@ -214,22 +243,90 @@ bool overlap(const void* a, size_t an, const void* b, size_t bn) {
     return ap < bp + bn && bp < ap + an;
 }
 }
+static float verify_rel_min_p() {
+    static const float v = [] {
+        const char* e = std::getenv("STRATA_VERIFY_REL_MIN_P");
+        return e && e[0] ? (float) std::atof(e) : 0.0f;
+    }();
+    return v;
+}
+static int verify_min_k() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_VERIFY_MIN_K");
+        const int k = e && e[0] ? std::atoi(e) : 6;
+        return k < 1 ? 1 : (k > 10 ? 10 : k);
+    }();
+    return v;
+}
+static float verify_top_p() {
+    static const float v = [] {
+        const char* e = std::getenv("STRATA_VERIFY_TOP_P");
+        return e && e[0] ? (float) std::atof(e) : 0.0f;
+    }();
+    return v;
+}
+static bool verify_adapt_layers() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_VERIFY_ADAPT_LAYERS");
+        return e && e[0] == '1';
+    }();
+    return v;
+}
+static int verify_interior_min_k() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_VERIFY_INTERIOR_MIN_K");
+        const int k = e && e[0] ? std::atoi(e) : 4;
+        return k < 1 ? 1 : (k > 10 ? 10 : k);
+    }();
+    return v;
+}
+static float verify_interior_rel_min_p() {
+    static const float v = [] {
+        const char* e = std::getenv("STRATA_VERIFY_INTERIOR_REL_MIN_P");
+        return e && e[0] ? (float) std::atof(e) : 0.0f;
+    }();
+    return v;
+}
+static void resolve_verify_router_params(int layer, float& rel_min_p, int& min_k, float& top_p) {
+    rel_min_p = verify_rel_min_p();
+    min_k = verify_min_k();
+    top_p = verify_top_p();
+    if (verify_adapt_layers() && layer >= 0) {
+        const bool is_tap = (layer == 5 || layer == 15 || layer == 25 || layer == 35 || layer == 45);
+        if (is_tap || layer < 4 || layer >= 44) {
+            // Boundary layers (0..3, 44..47) and DFlash2 tap layers: conservative anchor/tap fidelity
+            if (min_k < 7) min_k = 7;
+            if (top_p > 0.0f && top_p < 0.94f) top_p = 0.94f;
+        } else {
+            // Interior non-tap layers: confidence tail pruning
+            min_k = verify_interior_min_k();
+            const float ir = verify_interior_rel_min_p();
+            if (ir > 0.0f) rel_min_p = ir;
+        }
+    }
+}
 void native_router_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
 bool native_router_enabled() { return enabled.load(std::memory_order_relaxed); }
-void native_router_top10(const float* logits, int32_t* ids, float* weights, void* stream) {
+void native_router_top10(const float* logits, int32_t* ids, float* weights, void* stream, int layer) {
     if (!stream || !valid(logits, 512 * 4) || !valid(ids, 10 * 4) || !valid(weights, 10 * 4)
         || overlap(logits, 512 * 4, ids, 10 * 4) || overlap(logits, 512 * 4, weights, 10 * 4)
         || overlap(ids, 10 * 4, weights, 10 * 4))
         throw std::invalid_argument("native router requires a stream, aligned spans, and disjoint outputs");
-    route<<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
+    float rel_min_p = 0.0f, top_p = 0.0f;
+    int min_k = 6;
+    resolve_verify_router_params(layer, rel_min_p, min_k, top_p);
+    route<<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, rel_min_p, min_k, top_p);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
-void native_router_top10_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream) {
+void native_router_top10_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream, int layer) {
     if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * 512 * 4) || !valid(ids, (size_t) n_tok * 10 * 4) ||
         !valid(weights, (size_t) n_tok * 10 * 4))
         throw std::invalid_argument("native router (multi) requires a stream and aligned [n,512]/[n,10] buffers");
-    route_multi<<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
+    float rel_min_p = 0.0f, top_p = 0.0f;
+    int min_k = 6;
+    resolve_verify_router_params(layer, rel_min_p, min_k, top_p);
+    route_multi<<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok, rel_min_p, min_k, top_p);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

@@ -43,7 +43,11 @@ double DraftPolicy::cost_ms(int t) const {
     if (cost_n_[t] > 0) return cost_[t];
     static const bool flat_df2 = [] {
         const char* e = std::getenv("STRATA_DF2_MARGINAL");
-        return e != nullptr && e[0] != '\0' && e[0] != '0';
+        if (e != nullptr && e[0] != '\0' && e[0] != '0') return true;
+        const char* f = std::getenv("STRATA_DF2_FLAT_COST");
+        if (f != nullptr && f[0] != '\0' && f[0] != '0') return true;
+        const char* a = std::getenv("STRATA_DF2_ADAPTIVE");
+        return a != nullptr && std::atoi(a) == 4;
     }();
     const double* shape = flat_df2 ? kDf2Shape : kShape;
     // scale from the measured sizes, weighting each by how often it was seen

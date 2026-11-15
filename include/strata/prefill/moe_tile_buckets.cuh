@@ -55,7 +55,7 @@ inline int pick_max_bm(int64_t n, int n_expert) {
         if (val == 16 || val == 32 || val == 64) return val;
     }
     const double avg = (double) n / std::max(n_expert, 1);
-    if (avg <= 16.0) return 16;
+    if (avg <= 12.0) return 16;
     if (avg <= 40.0) return 32;
     return 64;
 }
@@ -140,8 +140,9 @@ __global__ inline void count_kernel(const int32_t* __restrict__ ids, int64_t n, 
 }
 
 __global__ inline void scan_buckets_kernel(Tables tb, int E, int max_bm = 64) {
-    __shared__ int sh[32];
+    __shared__ int sh[5][32];
     const int e = threadIdx.x;
+    const int lane = e & 31, w = e >> 5, nw = blockDim.x >> 5;
     const int c = (e < E) ? tb.cnt[e] : 0;
 
     // Legacy tile count (BM = 64)
@@ -149,35 +150,55 @@ __global__ inline void scan_buckets_kernel(Tables tb, int E, int max_bm = 64) {
 
     // Adaptive bucket tile counts
     int c64 = 0, c32 = 0, c16 = 0;
-    int n_full_64 = 0, r64 = 0;
-    int n_full_32 = 0, r32 = 0;
-
     if (max_bm == 16) {
         c16 = (c + 15) / 16;
     } else if (max_bm == 32) {
-        n_full_32 = c / 32;
-        r32 = c - 32 * n_full_32;
+        const int n_full_32 = c / 32;
+        const int r32 = c - 32 * n_full_32;
         c32 = n_full_32 + (r32 >= 17 ? 1 : 0);
         c16 = (r32 >= 1 && r32 <= 16) ? 1 : 0;
     } else {
-        n_full_64 = c / 64;
-        r64 = c - 64 * n_full_64;
-        c64 = n_full_64 + (r64 >= 49 ? 1 : 0);
-        c32 = (r64 >= 17 && r64 <= 48) ? 1 : 0;
-        c16 = ((r64 >= 1 && r64 <= 16) || (r64 >= 33 && r64 <= 48)) ? 1 : 0;
+        const int n_full_64 = c / 64;
+        const int r64 = c - 64 * n_full_64;
+        c64 = n_full_64 + (r64 >= 33 ? 1 : 0);
+        c32 = (r64 >= 17 && r64 <= 32) ? 1 : 0;
+        c16 = (r64 >= 1 && r64 <= 16) ? 1 : 0;
     }
 
-    int total_rows = 0;
-    int total_tiles_legacy = 0;
-    int total_tiles64 = 0;
-    int total_tiles32 = 0;
-    int total_tiles16 = 0;
+    int x0 = c, x1 = nt_legacy, x2 = c64, x3 = c32, x4 = c16;
+#pragma unroll
+    for (int k = 1; k < 32; k <<= 1) {
+        const int y0 = __shfl_up_sync(0xffffffffu, x0, k);
+        const int y1 = __shfl_up_sync(0xffffffffu, x1, k);
+        const int y2 = __shfl_up_sync(0xffffffffu, x2, k);
+        const int y3 = __shfl_up_sync(0xffffffffu, x3, k);
+        const int y4 = __shfl_up_sync(0xffffffffu, x4, k);
+        if (lane >= k) { x0 += y0; x1 += y1; x2 += y2; x3 += y3; x4 += y4; }
+    }
+    if (lane == 31) {
+        sh[0][w] = x0;
+        sh[1][w] = x1;
+        sh[2][w] = x2;
+        sh[3][w] = x3;
+        sh[4][w] = x4;
+    }
+    __syncthreads();
+    if (w < 5) {
+        int s = lane < nw ? sh[w][lane] : 0;
+#pragma unroll
+        for (int k = 1; k < 32; k <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, s, k);
+            if (lane >= k) s += y;
+        }
+        sh[w][lane] = s;
+    }
+    __syncthreads();
 
-    const int o    = block_excl_sum(c, &total_rows, sh);
-    const int to   = block_excl_sum(nt_legacy, &total_tiles_legacy, sh);
-    const int to64 = block_excl_sum(c64, &total_tiles64, sh);
-    const int to32 = block_excl_sum(c32, &total_tiles32, sh);
-    const int to16 = block_excl_sum(c16, &total_tiles16, sh);
+    const int o    = x0 - c + (w > 0 ? sh[0][w - 1] : 0);
+    const int to   = x1 - nt_legacy + (w > 0 ? sh[1][w - 1] : 0);
+    const int to64 = x2 - c64 + (w > 0 ? sh[2][w - 1] : 0);
+    const int to32 = x3 - c32 + (w > 0 ? sh[3][w - 1] : 0);
+    const int to16 = x4 - c16 + (w > 0 ? sh[4][w - 1] : 0);
 
     if (e < E) {
         tb.off[e]  = o;
@@ -186,72 +207,113 @@ __global__ inline void scan_buckets_kernel(Tables tb, int E, int max_bm = 64) {
         tb.ts64[e] = to64;
         tb.ts32[e] = to32;
         tb.ts16[e] = to16;
-
-        // Emit legacy tiles (BM = 64)
-        for (int i = 0; i < nt_legacy; ++i) {
-            tb.tiles[to + i] = make_int2(e, o + i * BM_B64);
-        }
-
-        if (max_bm == 16) {
-            // Emit B16 tiles (BM = 16)
-            for (int i = 0; i < c16; ++i) {
-                tb.tiles16[to16 + i] = make_int2(e, o + i * 16);
-            }
-        } else if (max_bm == 32) {
-            // Emit B32 tiles (BM = 32)
-            for (int i = 0; i < n_full_32; ++i) {
-                tb.tiles32[to32 + i] = make_int2(e, o + i * 32);
-            }
-            if (r32 >= 17) {
-                tb.tiles32[to32 + n_full_32] = make_int2(e, o + n_full_32 * 32);
-            }
-            // Emit B16 tiles (BM = 16)
-            if (r32 >= 1 && r32 <= 16) {
-                tb.tiles16[to16] = make_int2(e, o + n_full_32 * 32);
-            }
-        } else {
-            // Emit B64 tiles (BM = 64)
-            for (int i = 0; i < n_full_64; ++i) {
-                tb.tiles64[to64 + i] = make_int2(e, o + i * 64);
-            }
-            if (r64 >= 49) {
-                tb.tiles64[to64 + n_full_64] = make_int2(e, o + n_full_64 * 64);
-            }
-
-            // Emit B32 tiles (BM = 32)
-            if (r64 >= 17 && r64 <= 48) {
-                tb.tiles32[to32] = make_int2(e, o + n_full_64 * 64);
-            }
-
-            // Emit B16 tiles (BM = 16)
-            if (r64 >= 1 && r64 <= 16) {
-                tb.tiles16[to16] = make_int2(e, o + n_full_64 * 64);
-            } else if (r64 >= 33 && r64 <= 48) {
-                tb.tiles16[to16] = make_int2(e, o + n_full_64 * 64 + 32);
-            }
-        }
     }
 
     if (e == 0) {
-        tb.off[E]  = total_rows;
-        tb.ts[E]   = total_tiles_legacy;
-        tb.ts64[E] = total_tiles64;
-        tb.ts32[E] = total_tiles32;
-        tb.ts16[E] = total_tiles16;
+        tb.off[E]  = sh[0][nw - 1];
+        tb.ts[E]   = sh[1][nw - 1];
+        tb.ts64[E] = sh[2][nw - 1];
+        tb.ts32[E] = sh[3][nw - 1];
+        tb.ts16[E] = sh[4][nw - 1];
     }
 }
 
+__global__ inline void emit_tiles_kernel(Tables tb, int E, int max_bm = 64) {
+    const int e = (int) blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (e >= E) return;
+    const int c = tb.cnt[e];
+    if (c <= 0) return;
+    const int o = tb.off[e];
+    const int to = tb.ts[e];
+    const int nt_legacy = (c + BM_B64 - 1) / BM_B64;
+    for (int i = lane; i < nt_legacy; i += 32) {
+        tb.tiles[to + i] = make_int2(e, o + i * BM_B64);
+    }
+    if (max_bm == 16) {
+        const int to16 = tb.ts16[e];
+        const int c16 = (c + 15) / 16;
+        for (int i = lane; i < c16; i += 32) {
+            tb.tiles16[to16 + i] = make_int2(e, o + i * 16);
+        }
+    } else if (max_bm == 32) {
+        const int to32 = tb.ts32[e];
+        const int to16 = tb.ts16[e];
+        const int n_full_32 = c / 32;
+        const int r32 = c - 32 * n_full_32;
+        const int c32 = n_full_32 + (r32 >= 17 ? 1 : 0);
+        for (int i = lane; i < c32; i += 32) {
+            tb.tiles32[to32 + i] = make_int2(e, o + i * 32);
+        }
+        if (lane == 0 && r32 >= 1 && r32 <= 16) {
+            tb.tiles16[to16] = make_int2(e, o + n_full_32 * 32);
+        }
+    } else {
+        const int to64 = tb.ts64[e];
+        const int to32 = tb.ts32[e];
+        const int to16 = tb.ts16[e];
+        const int n_full_64 = c / 64;
+        const int r64 = c - 64 * n_full_64;
+        const int c64 = n_full_64 + (r64 >= 33 ? 1 : 0);
+        for (int i = lane; i < c64; i += 32) {
+            tb.tiles64[to64 + i] = make_int2(e, o + i * 64);
+        }
+        if (lane == 0 && r64 >= 17 && r64 <= 32) {
+            tb.tiles32[to32] = make_int2(e, o + n_full_64 * 64);
+        }
+        if (lane == 0 && r64 >= 1 && r64 <= 16) {
+            tb.tiles16[to16] = make_int2(e, o + n_full_64 * 64);
+        }
+    }
+}
+
+template <int BLOCK_THREADS, int ITEMS_PER_THREAD>
 __global__ inline void place_kernel(const int32_t* __restrict__ ids, int64_t n, int k, int E, Tables tb,
                                     int32_t* __restrict__ slot, int32_t* __restrict__ src,
                                     const float* __restrict__ w = nullptr, float* __restrict__ rw = nullptr) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const int e = ids[i];
-    if ((unsigned) e >= (unsigned) E) { if (slot) slot[i] = 0; return; }
-    const int p = atomicAdd(&tb.fill[e], 1);
-    if (slot) slot[i] = p;
-    if (src) src[p] = (int32_t) (i / k);
-    if (rw && w) rw[p] = w[i];
+    extern __shared__ int32_t s_hist[];
+    for (int e = threadIdx.x; e < E; e += BLOCK_THREADS) s_hist[e] = 0;
+    __syncthreads();
+
+    const int64_t cta_base = (int64_t) blockIdx.x * (BLOCK_THREADS * ITEMS_PER_THREAD);
+    int e_reg[ITEMS_PER_THREAD];
+    int off_reg[ITEMS_PER_THREAD];
+#pragma unroll
+    for (int r = 0; r < ITEMS_PER_THREAD; ++r) {
+        const int64_t i = cta_base + r * BLOCK_THREADS + threadIdx.x;
+        int e = -1;
+        int loc = 0;
+        if (i < n) {
+            e = ids[i];
+            if ((unsigned) e < (unsigned) E) {
+                loc = atomicAdd(&s_hist[e], 1);
+            } else {
+                if (slot) slot[i] = 0;
+                e = -1;
+            }
+        }
+        e_reg[r] = e;
+        off_reg[r] = loc;
+    }
+    __syncthreads();
+
+    for (int e = threadIdx.x; e < E; e += BLOCK_THREADS) {
+        const int cnt = s_hist[e];
+        if (cnt > 0) s_hist[e] = atomicAdd(&tb.fill[e], cnt);
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int r = 0; r < ITEMS_PER_THREAD; ++r) {
+        const int e = e_reg[r];
+        if (e >= 0) {
+            const int64_t i = cta_base + r * BLOCK_THREADS + threadIdx.x;
+            const int p = s_hist[e] + off_reg[r];
+            if (slot) slot[i] = p;
+            if (src) src[p] = (int32_t) (i / k);
+            if (rw && w) rw[p] = w[i];
+        }
+    }
 }
 
 inline void group_bucketed(const int32_t* ids, int64_t n, int k, int n_expert,
@@ -268,12 +330,22 @@ inline void group_bucketed(const int32_t* ids, int64_t n, int k, int n_expert,
         unsigned nb = (unsigned) std::min<int64_t>((n + 1023) / 1024, 64);
         count_kernel<<<nb, 1024, (size_t) n_expert * sizeof(int32_t), stream>>>(ids, n, n_expert, tb.cnt);
     }
-    const unsigned threads = (unsigned) std::max(32, ((n_expert + 31) / 32 * 32));
+    const unsigned threads = (unsigned) std::max(160, ((n_expert + 31) / 32 * 32));
     const int effective_max_bm = (max_bm == 16 || max_bm == 32 || max_bm == 64) ? max_bm : pick_max_bm(n, n_expert);
     scan_buckets_kernel<<<1, threads, 0, stream>>>(tb, n_expert, effective_max_bm);
+    if (n > 0) {
+        const unsigned nb_emit = (unsigned) ((n_expert + 7) / 8);
+        emit_tiles_kernel<<<nb_emit, 256, 0, stream>>>(tb, n_expert, effective_max_bm);
+    }
     if (n > 0 && (slot != nullptr || src != nullptr || rw != nullptr)) {
-        unsigned nb = (unsigned) ((n + 255) / 256);
-        place_kernel<<<nb, 256, 0, stream>>>(ids, n, k, n_expert, tb, slot, src, w, rw);
+        const size_t sh_bytes = (size_t) n_expert * sizeof(int32_t);
+        if (n > 16384) {
+            unsigned nb = (unsigned) ((n + 2047) / 2048);
+            place_kernel<512, 4><<<nb, 512, sh_bytes, stream>>>(ids, n, k, n_expert, tb, slot, src, w, rw);
+        } else {
+            unsigned nb = (unsigned) ((n + 511) / 512);
+            place_kernel<256, 2><<<nb, 256, sh_bytes, stream>>>(ids, n, k, n_expert, tb, slot, src, w, rw);
+        }
     }
 }
 

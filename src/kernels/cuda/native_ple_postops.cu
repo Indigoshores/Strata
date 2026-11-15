@@ -83,71 +83,12 @@ __global__ void conv_residual_kernel(const float* history, const float* normaliz
         const float term = __fmul_rn(x, w);
         sum = k == 0 ? term : __fadd_rn(sum, term);
     }
-    const float activation = sum / (1.0f + expf(-sum));
+    const float activation = __fdiv_rn(sum, __fadd_rn(1.0f, expf(-sum)));
     conv[c] = activation;
     // Exact hidden/result alias is safe: each thread owns one element.
     result[c] = __fadd_rn(hidden[c], __fadd_rn(gated[c], activation));
 }
 // ---- the batch: T tokens, the same arithmetic per element as the kernels above
-// weighted_rms_norm (native_gr_norm.cu) with the gamma row repeating every H rows (one token's H groups)
-__device__ float norm_warp_sum(float value) {
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
-    return value;
-}
-__global__ void rms_rep_kernel(const float* __restrict__ input, const float* __restrict__ gamma,
-                               float* __restrict__ output) {
-    constexpr int BlockSize = 1024;             // native_gr_rms_norm_weighted's choice for 2560 columns
-    const int tid = threadIdx.x;
-    const size_t row_offset = size_t(blockIdx.x) * N;
-    input += row_offset;
-    output += row_offset;
-    gamma += size_t(blockIdx.x % H) * N;
-    float partial = 0.0f;
-    for (int col = tid; col < N; col += BlockSize) {
-        const float value = input[col];
-        partial += value * value;
-    }
-    __shared__ float sums[32];
-    partial = norm_warp_sum(partial);
-    const int lane = tid % 32;
-    if (lane == 0) sums[tid / 32] = partial;
-    __syncthreads();
-    partial = 0.0f;
-    if (lane < BlockSize / 32) partial = sums[lane];
-    partial = norm_warp_sum(partial);
-    const float mean = partial / N;
-    const float scale = rsqrtf(mean + NG_RMS_EPS);
-    for (int col = tid; col < N; col += BlockSize) output[col] = scale * input[col] * gamma[col];
-}
-// rms_rep_kernel with the column count as a RUN-TIME divisor, as weighted_rms_norm<1024> (native_gr_rms_norm_weighted,
-// the per-token path) divides: under --use_fast_math a division by the constant N may become a multiplication by its
-// rounded reciprocal, which is not bitwise the run-time division.
-__global__ void rms_rep_rt_kernel(const float* __restrict__ input, const float* __restrict__ gamma,
-                                  float* __restrict__ output, int n_cols, float epsilon) {
-    constexpr int BlockSize = 1024;
-    const int tid = threadIdx.x;
-    const size_t row_offset = size_t(blockIdx.x) * n_cols;
-    input += row_offset;
-    output += row_offset;
-    gamma += size_t(blockIdx.x % H) * n_cols;
-    float partial = 0.0f;
-    for (int col = tid; col < n_cols; col += BlockSize) {
-        const float value = input[col];
-        partial += value * value;
-    }
-    __shared__ float sums[32];
-    partial = norm_warp_sum(partial);
-    const int lane = tid % 32;
-    if (lane == 0) sums[tid / 32] = partial;
-    __syncthreads();
-    partial = 0.0f;
-    if (lane < BlockSize / 32) partial = sums[lane];
-    partial = norm_warp_sum(partial);
-    const float mean = partial / n_cols;
-    const float scale = rsqrtf(mean + epsilon);
-    for (int col = tid; col < n_cols; col += BlockSize) output[col] = scale * input[col] * gamma[col];
-}
 __global__ void broadcast_batch_kernel(const float* value, const float* gate, float* gated, int T) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(T) * D) return;
@@ -169,7 +110,7 @@ __global__ void conv_residual_batch_kernel(const float* history, const float* no
         const float term = __fmul_rn(x, wk);
         sum = k == 0 ? term : __fadd_rn(sum, term);
     }
-    const float activation = sum / (1.0f + expf(-sum));
+    const float activation = __fdiv_rn(sum, __fadd_rn(1.0f, expf(-sum)));
     hidden[i] = __fadd_rn(hidden[i], __fadd_rn(gated[i], activation));
 }
 // the history after the chunk: the last nine normalized rows (older ones from the history when T < 9)
@@ -262,11 +203,11 @@ void native_ple_postops_batch(float* key, float* hidden, const float* value, flo
     auto st = static_cast<cudaStream_t>(stream);
     const unsigned rows = unsigned(T) * H;
     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
-    rms_rep_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key);
-    rms_rep_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm);
+    native_gr_rms_norm_weighted_multi(key, w.norm_key, key, N, H, T, NG_RMS_EPS, stream);
+    native_gr_rms_norm_weighted_multi(hidden, w.norm_query, query_norm, N, H, T, NG_RMS_EPS, stream);
     gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
     broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
-    rms_rep_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm);
+    native_gr_rms_norm_weighted_multi(gated, w.norm_conv, query_norm, N, H, T, NG_RMS_EPS, stream);
     conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
     history_batch_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T);
     launch_check();
@@ -279,11 +220,11 @@ void native_ple_postops_batch_snap(float* key, float* hidden, const float* value
     auto st = static_cast<cudaStream_t>(stream);
     const unsigned rows = unsigned(T) * H;
     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
-    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key, N, NG_RMS_EPS);
-    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
+    native_gr_rms_norm_weighted_multi(key, w.norm_key, key, N, H, T, NG_RMS_EPS, stream);
+    native_gr_rms_norm_weighted_multi(hidden, w.norm_query, query_norm, N, H, T, NG_RMS_EPS, stream);
     gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
     broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
-    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
+    native_gr_rms_norm_weighted_multi(gated, w.norm_conv, query_norm, N, H, T, NG_RMS_EPS, stream);
     conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
     history_batch_snap_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T, snap);
     launch_check();

@@ -21,6 +21,7 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace strata::core { class PeerExperts; class DFlashDrafter; }
 namespace strata::kernels::cpu { class ExpertPool; }
@@ -43,6 +44,21 @@ struct PrefillStats {
 
 }  // namespace strata::prefill
 namespace strata::core { class MtpDrafter; }
+namespace strata::prefill {
+
+/// In-pass prompt checkpoint captured on one Prefill stage at cumulative token length `pos`
+/// (state after `[0, pos)`).  Matches ConversationCheckpoint's GPU payload layout so callers can
+/// save mid-prompt checkpoints without splitting the prefill pass into separate runs.
+struct PassCheckpoint {
+    int64_t pos = 0;
+    std::vector<uint8_t> gdn;
+    std::vector<uint8_t> ple;
+    std::vector<uint8_t> tails;
+    std::vector<uint8_t> dead;
+    std::vector<uint8_t> block_pos;
+};
+
+}  // namespace strata::prefill
 namespace strata::prefill {
 
 class Prefill {
@@ -191,6 +207,16 @@ public:
     /// mid-prompt checkpoint takes each stage's part.  Runs on that stage's thread, with its device current.
     std::function<bool(int64_t done, std::string& err)> on_stage_chunk;
 
+    /// Request in-pass checkpoints at cumulative prompt prefix lengths `L` in `(pos0, pos0 + n]`,
+    /// capturing GDN, PLE, and QSA-indexer running state mid-chunk without splitting `run()`.
+    /// Persists across `run()` calls until `clear_checkpoints()`, and propagates per chunk across
+    /// layer-split stages.
+    void set_checkpoints(std::vector<int64_t> positions);
+    void clear_checkpoints();
+    /// Called on each stage after the chunk covering `[pos0, pos0 + T)` settles, for every requested
+    /// checkpoint in `(pos0, pos0 + T]` in ascending order (before handing off to `next_` or calling `on_chunk`).
+    std::function<bool(PassCheckpoint&& cp, std::string& err)> on_checkpoint;
+
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
     std::function<bool()> should_stop;
     /// The first stage only, checked before every chunk but the first: true ends the run there as if the prompt
@@ -259,6 +285,7 @@ private:
     std::vector<int> tap_layers_;
     std::vector<int> tap_local_;                  ///< the tapped layers this stage runs (run)
     int64_t tap_first_ = 0, tap_cap_ = 0;
+    std::vector<int64_t> ckpt_positions_;
     float* tap_dev_ = nullptr;
     Prefill* next_ = nullptr;
     Prefill* helper_ = nullptr;         ///< set_stage_helper

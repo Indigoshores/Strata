@@ -30,7 +30,8 @@ bool strata_pf_gemm_f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t 
 bool strata_pf_hcdown_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, const uint16_t* Wi, int64_t nd,
                            int64_t ni, float* lo, float* inj, int64_t T, int64_t K, void* stream = nullptr);
 bool strata_pf_hcdown_q8_0(const uint16_t* X, int64_t ldx, const void* Wd_q8_0, const uint16_t* Wi, int64_t nd,
-                           int64_t ni, float* lo, float* inj, int64_t T, int64_t K, void* stream = nullptr);
+                           int64_t ni, float* lo, float* inj, int64_t T, int64_t K, void* stream = nullptr,
+                           uint16_t* lo16_out = nullptr);
 bool strata_pf_gemm_q8_0_ld(const uint16_t* X, int64_t ldx, const void* W_q8_0, float* Y, int64_t T,
                             int64_t N, int64_t K, int64_t ldy, float beta, void* stream = nullptr);
 #else
@@ -38,7 +39,7 @@ bool strata_pf_gemm_q8_0_ld(const uint16_t* X, int64_t ldx, const void* W_q8_0, 
 inline bool strata_pf_hcdown_bf16(const uint16_t*, int64_t, const uint16_t*, const uint16_t*, int64_t, int64_t, float*, float*,
                                    int64_t, int64_t, void* = nullptr) { return false; }
 inline bool strata_pf_hcdown_q8_0(const uint16_t*, int64_t, const void*, const uint16_t*, int64_t, int64_t, float*, float*,
-                                  int64_t, int64_t, void* = nullptr) { return false; }
+                                  int64_t, int64_t, void* = nullptr, uint16_t* = nullptr) { return false; }
 inline bool strata_pf_gemm_q8_0_ld(const uint16_t*, int64_t, const void*, float*, int64_t, int64_t, int64_t, int64_t,
                                    float, void* = nullptr) { return false; }
 #endif
@@ -60,6 +61,11 @@ bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
 /// W_q8_0: N x K row-major, Q8_0 format (each row has K / 32 contiguous 34-byte block_q8_0 blocks)
 /// Y: T x N row-major (leading dimension ldy), FP32
 /// Returns true if executed on WMMA, false if unsupported shape/parameters.
+bool strata_pf_gemm_bf16_smalln(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T,
+                                 int64_t N, int64_t K, int64_t ldy, float beta, void* stream = nullptr);
+bool strata_pf_gemm_bf16_pair48(const uint16_t* X, int64_t ldx, const uint16_t* Wa, const uint16_t* Wb, float* Y,
+                                 int64_t T, int64_t K, int64_t ldy, void* stream = nullptr);
+
 bool strata_wmma_gemm_q8_0(const void* X, bool x_is_f16, int64_t ldx,
                            const void* W_q8_0, float* Y,
                            int64_t T, int64_t N, int64_t K, int64_t ldy,

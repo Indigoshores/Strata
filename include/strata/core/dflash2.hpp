@@ -40,7 +40,8 @@ public:
     static constexpr int kRows = 8;           ///< block rows: the anchor + 7 masks
     static constexpr int kDrafts = kRows - 1;
     static constexpr int kRing2048 = 2048;    ///< positions the deferred-rows buffer holds
-    static constexpr int kRing = 2064;        ///< K/V slots per layer: the 2048 window + slack for rows written ahead of a rejection
+    static constexpr int kRing = 2064;        ///< default K/V slots per layer: the 2048 window + slack for rows written ahead of a rejection
+    static constexpr int kMaxRing = 16416;    ///< max opt-in STRATA_DF2_WINDOW (16400) + 16 slack
 
     Dflash2Drafter() = default;
     ~Dflash2Drafter();
@@ -158,6 +159,8 @@ public:
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
     int n_embd() const { return N_; }
+    int window() const { return window_; }
+    int ring_slots() const { return ring_slots_; }
     int mask_token() const { return mask_token_; }   ///< the token whose embedding fills the block's 7 mask rows (the split engine stages the block's embeddings itself)
     const std::vector<int>& tap_layers() const { return taps_; }
     cudaStream_t stream() const { return cs_; }
@@ -176,7 +179,8 @@ private:
     const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).off); }
     /// planar Q8 matrices (1..3 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd);
-    bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true);
+    bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true,
+                        const int32_t* pos_dev = nullptr, int8_t* logq_dst = nullptr, float* logd_dst = nullptr);
     bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
     bool capture(int n, const float* taps, std::string& err);
     bool alloc(std::string& err);
@@ -198,7 +202,7 @@ private:
     bool make_streams(std::string& err);
     uint64_t vram_ = 0;
     bool q4_ = false;   // the pack's matrices are Q4_0 (tools/dflash2_pack.py --q4_0)
-    int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
+    int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, ring_slots_ = kRing, group_ = 16, rank_ = 256, mask_token_ = 0;
     float theta_ = 10000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;
     int64_t vocab_ = 0;
@@ -260,9 +264,12 @@ private:
     uint64_t stash_budget_ = 256ull << 20;
     int8_t* h_logq_ = nullptr;      ///< pinned: the last update's codes [8][2560] ...
     float* h_logd_ = nullptr;       ///< ... and scales [8][80], filled by the update's graph
+    int32_t* ctx_pos_dev_ = nullptr; ///< device staging [kRing2048] for single-sync batched context()
+    int8_t* h_ctx_logq_ = nullptr;   ///< pinned staging [kRing2048][2560] for single-sync batched context()
+    float* h_ctx_logd_ = nullptr;    ///< pinned staging [kRing2048][80] for single-sync batched context()
     int64_t pend_pos0_ = -1;        ///< positions the update in flight will leave in h_log*
     int pend_n_ = 0;
-    int64_t slot_pos_[kRing] = {};  ///< host shadow of the device ring tags: (epoch << 32 | position) of the row each slot holds, -1 none
+    int64_t slot_pos_[kMaxRing] = {};  ///< host shadow of the device ring tags: (epoch << 32 | position) of the row each slot holds, -1 none
     uint8_t* rb_q_ = nullptr;       ///< rebuild scratch (device): the window's codes, scales and positions
     float* rb_d_ = nullptr;
     int32_t* rb_pos_ = nullptr;

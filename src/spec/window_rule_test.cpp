@@ -114,6 +114,17 @@ int main() {
         check(choose_df2_adaptive_window(8, 0.65, 0.75, pb, 2) == 2, "adaptive mode 2 prevents T=1 collapse and stops at marginal floor");
         // mode 3: combines EMA + tail floor
         check(choose_df2_adaptive_window(8, 0.65, 0.90, pb, 3) == 2, "adaptive mode 3 stops at marginal floor 0.20 < 0.35");
+        // mode 4: calibrated UMA E[tok]/C(T, pos) keeps full Code chain and extends profitable Prose drafts
+        const float p_code[8] = {0.88f, 0.85f, 0.82f, 0.80f, 0.78f, 0.75f, 0.72f, 0.70f};
+        check(choose_df2_adaptive_window(8, 0.65, 0.88, p_code, 4, 4096) == 8, "adaptive mode 4 keeps T=8 on high-confidence code");
+        const float p_prose[8] = {0.65f, 0.58f, 0.52f, 0.48f, 0.15f, 0.40f, 0.40f, 0.40f};
+        check(choose_df2_adaptive_window(8, 0.65, 0.55, p_prose, 4, 4096) >= 4 &&
+              choose_df2_adaptive_window(8, 0.65, 0.55, p_prose, 4, 4096) <= 5,
+              "adaptive mode 4 extends medium-entropy prose past T=2 and stops at weak link");
+        const float p_hi_ent[8] = {0.72f, 0.64f, 0.58f, 0.52f, 0.48f, 0.45f, 0.40f, 0.38f};
+        check(choose_df2_adaptive_window(8, 0.65, 0.40, p_hi_ent, 4, 8192) >= 2 &&
+              choose_df2_adaptive_window(8, 0.65, 0.40, p_hi_ent, 4, 8192) <= 3,
+              "adaptive mode 4 bounds high-entropy long-context prose to T=2..3");
     }
     std::printf("%s\n", g_fail == 0 ? "window_rule_test: ok" : "window_rule_test: FAILED");
     return g_fail == 0 ? 0 : 1;
