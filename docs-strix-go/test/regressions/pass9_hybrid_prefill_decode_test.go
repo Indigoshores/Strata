@@ -77,9 +77,9 @@ func TestPass9HybridPrefillDecodeInvariants(t *testing.T) {
 		t.Errorf("invariant violation: --prefill must be '18432', got %q (present=%v)", val, ok)
 	}
 
-	// 5. Invariant: --spec must be 7 (Pass 8c coupled MTP + lookup verification)
-	if val, ok := argMap["--spec"]; !ok || val != "7" {
-		t.Errorf("invariant violation: --spec must be '7', got %q (present=%v)", val, ok)
+	// 5. Invariant: --spec must be 7 (coupled MTP) or 8 (Pass 10.1 DFlash2)
+	if val, ok := argMap["--spec"]; !ok || (val != "7" && val != "8") {
+		t.Errorf("invariant violation: --spec must be '7' or '8', got %q (present=%v)", val, ok)
 	}
 
 	// 6. Multimodal Vision Invariant: Vision must be configured in CPU mode (gpu=false) with strata-vision.exe and mmproj-BF16.gguf

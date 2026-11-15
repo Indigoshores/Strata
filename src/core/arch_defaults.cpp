@@ -68,7 +68,8 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
 #endif
 
         {"STRATA_GDN_CHUNKED", "1"},     // chunked DeltaNet recurrence on gfx11 matrix cores (Gufo #758 29e900c9)
-        {"STRATA_GDN_CHUNKED_MIN_T", "64"}, // minimum chunk length for chunked DeltaNet recurrence (Wave 1)
+        {"STRATA_GDN_CHUNKED_MIN_T", "128"}, // minimum chunk length for chunked DeltaNet recurrence (aligned across engine + launcher)
+        {"STRATA_OWNED_PRICE", "exact"}, // exact prompt chunk buffer reservation (-6.6 GiB VRAM on 18432-token chunks)
         {"STRATA_WDDM_FLUSH", "0"},      // Pass 5B.4: 0 avoids unnecessary synchronous WDDM flush overhead
         {"STRATA_MOE_MAX_BM", "64"},     // Pass 5B.4: grouped MoE max block multiple
         {"STRATA_FUSE_HITS", "1"},       // graph fusion: fuse hits

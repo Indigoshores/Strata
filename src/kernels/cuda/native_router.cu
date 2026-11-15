@@ -288,13 +288,20 @@ static float verify_interior_rel_min_p() {
     return v;
 }
 static void resolve_verify_router_params(int layer, float& rel_min_p, int& min_k, float& top_p) {
+    const bool is_tap = (layer == -2 || layer == 5 || layer == 15 || layer == 25 || layer == 35 || layer == 45);
+    if (is_tap) {
+        // DFlash2 feature-tap layers: always preserve exact full top-10 routing (zero tail pruning)
+        rel_min_p = 0.0f;
+        min_k = 10;
+        top_p = 0.0f;
+        return;
+    }
     rel_min_p = verify_rel_min_p();
     min_k = verify_min_k();
     top_p = verify_top_p();
     if (verify_adapt_layers() && layer >= 0) {
-        const bool is_tap = (layer == 5 || layer == 15 || layer == 25 || layer == 35 || layer == 45);
-        if (is_tap || layer < 4 || layer >= 44) {
-            // Boundary layers (0..3, 44..47) and DFlash2 tap layers: conservative anchor/tap fidelity
+        if (layer < 4 || layer >= 44) {
+            // Boundary layers (0..3, 44..47): conservative anchor fidelity
             if (min_k < 7) min_k = 7;
             if (top_p > 0.0f && top_p < 0.94f) top_p = 0.94f;
         } else {
