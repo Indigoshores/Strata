@@ -141,6 +141,10 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err = nullptr,
                    bool allow_partial = false);
+/// STRATA_VERIFY_ECAP (relaxed MTP, opt-in): cap the verify window's expert set in place - token 0 keeps all k picks,
+/// the speculative tail (tokens 1..n-1) keeps the top (cap - k) entries by routing weight; dropped entries fold
+/// round-robin over kept experts with weight 0 (no extra expert read, zero contribution). No-op when n <= k or cap <= k.
+void verify_ecap(int32_t* ids, float* w, int n, int k, int cap, void* stream);
 #ifdef STRATA_Q4_OPT
 /// Fused router top-8 (256 experts) + all-resident plan in a single launch (n_tok in 1..8); alesha-pro/Strata qwen4-opt.  CUDA sm_70+ only:
 /// `route_and_plan_256x8_supported()` says whether the device takes it (false on HIP and on Pascal, the two-launch path runs there).

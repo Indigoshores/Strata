@@ -3150,6 +3150,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             route_tail_renorm(ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n, (int) K, (int) g.n_expert,
                               strata::core::tail_skip_rank(), cs);
         }
+        // STRATA_VERIFY_ECAP (PR #3545, relaxed MTP, opt-in): cap the window's unique experts before planning -
+        // token 0 keeps all K picks, the speculative tail keeps the top (cap - K) entries by routing weight.
+        static const int ecap = [] { const char* v = std::getenv("STRATA_VERIFY_ECAP"); return v ? std::atoi(v) : 0; }();
+        if (ecap > K && n > 1)
+            strata::kernels::verify_ecap(ids_ + tb * K, w_ + tb * K, n * (int) K, (int) K, ecap, cs);
         if (ar_on()) {
 #ifdef STRATA_Q4_OPT
             if (!plan_fused)
