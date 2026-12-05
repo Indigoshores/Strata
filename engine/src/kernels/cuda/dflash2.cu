@@ -1591,7 +1591,8 @@ __device__ __forceinline__ float q4row_at(const uint8_t* row, int i) {
 template <bool Q4>
 __global__ void select_kernel(const float* __restrict__ hp, const float* __restrict__ unary, const int32_t* __restrict__ tok,
                               const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, int rank, int rows,
-                              const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob) {
+                              const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob,
+                              int32_t* __restrict__ out_tok2, float* __restrict__ out_prob2) {
     __shared__ float vp[256];
     __shared__ float sc[kDf2TopK];
     __shared__ int prev;
@@ -1631,6 +1632,14 @@ __global__ void select_kernel(const float* __restrict__ hp, const float* __restr
             for (int j = 0; j < kDf2TopK; ++j) z += __expf(sc[j] - bv);
             out_tok[i] = tok[i * kDf2TopK + bj];
             out_prob[i] = 1.0f / z;
+            if (out_tok2 && out_prob2) {
+                int bj2 = -1;
+                float bv2 = -INFINITY;
+                for (int j = 0; j < kDf2TopK; ++j)
+                    if (j != bj && sc[j] > bv2) { bv2 = sc[j]; bj2 = j; }
+                out_tok2[i] = bj2 >= 0 ? tok[i * kDf2TopK + bj2] : out_tok[i];
+                out_prob2[i] = bj2 >= 0 ? __expf(bv2 - bv) / z : 0.0f;
+            }
             prev = out_tok[i];
         }
         __syncthreads();
@@ -1984,10 +1993,11 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
 }
 
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
-                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4) {
+                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4,
+                int32_t* out_tok2, float* out_prob2) {
     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
-    if (cb_q4) select_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
-    else select_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
+    if (cb_q4) select_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, out_tok2, out_prob2);
+    else select_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, out_tok2, out_prob2);
     check("select");
 }
 

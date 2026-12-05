@@ -34,6 +34,19 @@ namespace strata::core {
 
 class NativeHead;
 
+/// STRATA_DF2_TREE=1: Single-fork speculative tree draft (up to 8 tokens: root + Branch A + 1..2 Branch B tokens).
+struct TreeDraft {
+    int total_tokens = 0;
+    int branch_start = 0;
+    int branch_root_slot = 0;
+    int32_t tokens[8] = {};
+    int32_t pos_offsets[8] = {};
+    int32_t parent_slot[8] = {};
+    uint32_t attn_mask[8] = {};
+    float probs[8] = {};
+    float alt_prob = 0.0f;
+};
+
 class Dflash2Drafter {
 public:
     static constexpr int kRows = 8;           ///< block rows: the anchor + 7 masks
@@ -141,6 +154,11 @@ public:
     /// own stream) can launch first and finish after, so their graphs run at the same time.
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
+    /// STRATA_DF2_TREE=1: single-fork tree draft (collects an in-flight draft_launch if matching, else runs draft()).
+    bool draft_tree(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int cap,
+                    float branch_thresh, float min_alt_prob, TreeDraft& td_tree,
+                    int32_t* drafts, float* dprob, std::string& err,
+                    const double* cost_tbl = nullptr, double ema_acc = 0.65);
 
     /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
     bool prepare(const float* taps_dev, std::string& err);
@@ -231,8 +249,8 @@ private:
     float *fcy_ = nullptr, *hctx_ = nullptr, *kc_ = nullptr, *vc_ = nullptr;
     float *h_ = nullptr, *xn_ = nullptr, *xc_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qn_ = nullptr, *k_ = nullptr, *v_ = nullptr, *kblk_ = nullptr;
     float *ao_ = nullptr, *o_ = nullptr, *gate_ = nullptr, *up_ = nullptr, *mlp_ = nullptr, *part_ = nullptr, *fn_ = nullptr;
-    float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr;
-    int32_t *toptok_ = nullptr, *out_tok_ = nullptr;
+    float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr, *out_prob2_ = nullptr;
+    int32_t *toptok_ = nullptr, *out_tok_ = nullptr, *out_tok2_ = nullptr;
     uint32_t* topscratch_ = nullptr;
     cudaGraphExec_t exec_[kRows + 1] = {};
     const float* graph_taps_ = nullptr;

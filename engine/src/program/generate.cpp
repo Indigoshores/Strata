@@ -23578,6 +23578,23 @@ int main(int argc, char** argv) {
             };
             // the next round's drafts from the committed rows' taps (DFlash2), as the CLI loop does
             strata::spec::Df2AccTracker df2_ctrl;
+            static const bool df2_tree_on = [] {
+                const char* e = std::getenv("STRATA_DF2_TREE");
+                return e != nullptr && e[0] != '\0' && e[0] != '0';
+            }();
+            strata::core::TreeDraft td_tree;
+            bool tree_draft_ready = false;
+            int64_t df2_tree_windows = 0, df2_tree_b_wins = 0, df2_tree_b_rescued = 0;
+            struct Df2TapEvent {
+                cudaEvent_t ev = nullptr;
+                int dev = -1;
+                ~Df2TapEvent() {
+                    if (ev != nullptr) {
+                        const strata::core::OnDevice on_dev(dev);
+                        cudaEventDestroy(ev);
+                    }
+                }
+            } df2_tap_ev;
             auto df2_ple_prefetch = [&](int32_t anchor_tok) {
                 if (!ss.ple.ready() || ss.ple.table == nullptr) return;
                 int n_pf = 0;
@@ -23612,7 +23629,14 @@ int main(int argc, char** argv) {
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 const float* tp = df2_win_taps(a_ + 1, err);
-                if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
+                tree_draft_ready = false;
+                if (df2_tree_on) {
+                    const int tree_cap = (int) std::clamp<int64_t>((cap_now() - produced_n) + 1, 1, std::min<int>(S_mtp, 8));
+                    if (tp == nullptr || !df2.draft_tree(tp, a_ + 1, p, outv[(size_t) a_], tree_cap, 0.72f, 0.24f, td_tree, dd, pp, err)) return false;
+                    tree_draft_ready = true;
+                } else {
+                    if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
+                }
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 df2_ple_prefetch(outv[(size_t) a_]);
                 return true;
@@ -23775,17 +23799,40 @@ int main(int argc, char** argv) {
                     const int sx = policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
                     if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; }
                 }
-                const int T_mtp = T;
+                int T_mtp = T;
                 T += chain_n;
+                bool can_tree = false;
+#if defined(STRATA_HAVE_DFLASH2)
+                can_tree = req_df2 && df2_tree_on && !first_window && !merged && !from_sfx && chain_n == 0 &&
+                           !win_forced && !gated_proposal && !hold_on && !dump_on && req_logprobs < 0 &&
+                           fol == nullptr && !o.draft_auto && tree_draft_ready &&
+                           td_tree.branch_start > 0 && td_tree.total_tokens > td_tree.branch_start &&
+                           td_tree.total_tokens <= 8 && (cap_now() - produced_n) >= 2 &&
+                           (p + td_tree.total_tokens <= o.max_context);
+                if (can_tree) {
+                    T = td_tree.total_tokens;
+                    T_mtp = T;
+                    ver.set_tree_window(td_tree.pos_offsets, td_tree.parent_slot, td_tree.attn_mask, td_tree.total_tokens);
+                } else {
+                    ver.clear_tree_window();
+                }
+#endif
                 const bool timed_round = !first_window;
                 const Clock::time_point round0 = Clock::now();
                 if (p + T > o.max_context) break;
                 window[0] = x;
-                for (int i = 1; i < T_mtp; ++i)
-                    window[(size_t) i] = merged     ? (int32_t) ids[(size_t) (p + i)]
-                                         : from_sfx ? sbuf[(size_t) i - 1]
-                                                    : drafts[(size_t) i - 1];
-                for (int i = 0; i < chain_n; ++i) window[(size_t) (T_mtp + i)] = cbuf[(size_t) i];
+#if defined(STRATA_HAVE_DFLASH2)
+                if (can_tree) {
+                    for (int i = 1; i < T; ++i) window[(size_t) i] = td_tree.tokens[i];
+                } else
+#endif
+                {
+                    for (int i = 1; i < T_mtp; ++i)
+                        window[(size_t) i] = merged     ? (int32_t) ids[(size_t) (p + i)]
+                                             : from_sfx ? sbuf[(size_t) i - 1]
+                                                        : drafts[(size_t) i - 1];
+                    for (int i = 0; i < chain_n; ++i) window[(size_t) (T_mtp + i)] = cbuf[(size_t) i];
+                }
                 if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
                 drive.d.layers = 0;
                 drive.d.experts = 0;
@@ -23993,6 +24040,7 @@ int main(int argc, char** argv) {
                 // from it.  One flag read per window; a request that ends by its cap or EOS never sets the flag.
                 if (stop_skip && stop_req.load() &&
                     strata::core::serve_skip_stopped_window(true, true, merged, first_window, ver.commit_deferred())) {
+                    ver.clear_tree_window();
                     finish = "cancel";
                     break;
                 }
@@ -24008,7 +24056,55 @@ int main(int argc, char** argv) {
                     }
                 }
                 int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
-                while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                std::vector<int32_t> tree_acc;
+                bool tree_linear = true;
+#if defined(STRATA_HAVE_DFLASH2)
+                if (can_tree) {
+                    tree_acc = {0};
+                    int cur = 0;
+                    for (int s = 1; s < td_tree.total_tokens; ++s) {
+                        if (td_tree.parent_slot[s] == cur && window[(size_t) s] == outv[(size_t) cur]) {
+                            tree_acc.push_back(s);
+                            cur = s;
+                        }
+                    }
+                    if (stop_bound) {
+                        int lim = 0;
+                        for (int i = 0; i < (int) tree_acc.size(); ++i) {
+                            ++lim;
+                            if (produced_n + lim >= cap_now()) break;
+                            if (std::find(o.eos_ids.begin(), o.eos_ids.end(),
+                                          (int64_t) outv[(size_t) tree_acc[(size_t) i]]) != o.eos_ids.end()) break;
+                        }
+                        if (lim < (int) tree_acc.size()) tree_acc.resize((size_t) lim);
+                    }
+                    a = (int) tree_acc.size() - 1;
+                    ++df2_tree_windows;
+                    const bool win_B = td_tree.branch_start > 0 && td_tree.branch_start < td_tree.total_tokens &&
+                                       tree_acc.back() >= td_tree.branch_start;
+                    if (win_B) {
+                        ++df2_tree_b_wins;
+                        df2_tree_b_rescued += std::max<int>(0, (int) tree_acc.size() - (td_tree.branch_root_slot + 1));
+                    }
+                    for (int i = 0; i <= a; ++i) {
+                        if (tree_acc[(size_t) i] != i) { tree_linear = false; break; }
+                    }
+                    if (!tree_linear) {
+                        int32_t kw[8], ko[8];
+                        for (int i = 0; i <= a; ++i) {
+                            kw[i] = window[(size_t) tree_acc[(size_t) i]];
+                            ko[i] = outv[(size_t) tree_acc[(size_t) i]];
+                        }
+                        for (int i = 0; i <= a; ++i) {
+                            window[(size_t) i] = kw[i];
+                            outv[(size_t) i] = ko[i];
+                        }
+                    }
+                } else
+#endif
+                {
+                    while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                }
                 if (fol != nullptr && fol_lp != nullptr) {   // rows 0..a have valid logits (their inputs are the accepted tokens)
                     std::vector<int32_t> fol_tg((size_t) a + 1, -1);
                     for (int i = 0; i <= a; ++i) {
@@ -24022,7 +24118,7 @@ int main(int argc, char** argv) {
                 }
                 // A merged window contains prompt rows: every one must still be committed.
                 // Otherwise do not cache accepted rows whose outputs this request cannot emit.
-                if ((stop_bound || hold_on) && !merged)
+                if (!can_tree && (stop_bound || hold_on) && !merged)
                     a = strata::core::serve_stop_bound(a + 1, strata::core::serve_hold_remaining(a + 1, produced_n, max_new,
                                                            hold_on ? req_hold_n : -1, req_hold_id, outv.data()),
                                                        outv.data(), [&](int32_t y) {
@@ -24030,9 +24126,9 @@ int main(int argc, char** argv) {
                     }) - 1;
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
-                if (!from_sfx && !first_window)
+                if (!from_sfx && !first_window && !can_tree)
                     for (int d = 0; d < T_mtp - 1 && d < 8 && d <= a; ++d) { ++dp_tested[d]; dp_ok[d] += d < a; }
-                if (strata::core::MtpDrafter::top2_env() && !from_sfx && !first_window && a < T_mtp - 1 && a < 8) {
+                if (strata::core::MtpDrafter::top2_env() && !from_sfx && !first_window && !can_tree && a < T_mtp - 1 && a < 8) {
                     ++t2_rej[a];
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
                 }
@@ -24050,6 +24146,49 @@ int main(int argc, char** argv) {
                 } df2_early;
                 bool df2_noted = false;
 #if defined(STRATA_HAVE_DFLASH2)
+                bool df2_tap_compacted = false;
+                auto compact_df2_tree_taps = [&]() -> bool {
+                    if (!can_tree || tree_linear || df2_tap_compacted || !use_df2) return true;
+                    if (ver.device() == df2.device()) {
+                        const strata::core::OnDevice on_ver(ver.device());
+                        if (df2_tap_ev.ev == nullptr) {
+                            if (cudaEventCreateWithFlags(&df2_tap_ev.ev, cudaEventDisableTiming) != cudaSuccess) {
+                                err = "dflash2: tree tap event create failed";
+                                return false;
+                            }
+                            df2_tap_ev.dev = ver.device();
+                        }
+                        if (cudaEventRecord(df2_tap_ev.ev, ver.stream()) != cudaSuccess) {
+                            err = "dflash2: tree tap event record failed";
+                            return false;
+                        }
+                    } else {
+                        if (!ver.wait_commit(err)) return false;
+                        const strata::core::OnDevice on_ver(ver.device());
+                        if (cudaStreamSynchronize(ver.stream()) != cudaSuccess) {
+                            err = "dflash2: verifier stream sync failed";
+                            return false;
+                        }
+                    }
+                    const strata::core::OnDevice on_df2(df2.device());
+                    if (ver.device() == df2.device() && cudaStreamWaitEvent(df2.stream(), df2_tap_ev.ev, 0) != cudaSuccess) {
+                        err = "dflash2: tree tap stream wait failed";
+                        return false;
+                    }
+                    const size_t row_floats = (size_t) df2.n_taps() * (size_t) df2.n_embd();
+                    float* tdev = const_cast<float*>(ver.tap_dev());
+                    for (int i = 0; i <= a; ++i) {
+                        if (tree_acc[(size_t) i] != i &&
+                            cudaMemcpyAsync(tdev + (size_t) i * row_floats,
+                                            tdev + (size_t) tree_acc[(size_t) i] * row_floats,
+                                            row_floats * sizeof(float), cudaMemcpyDeviceToDevice, df2.stream()) != cudaSuccess) {
+                            err = "dflash2: tree tap compact failed";
+                            return false;
+                        }
+                    }
+                    df2_tap_compacted = true;
+                    return true;
+                };
                 static const bool df2_early_on = [] {
                     const char* e = std::getenv("STRATA_DF2_EARLY_LAUNCH");
                     return e != nullptr && e[0] != '\0' && e[0] != '0';
@@ -24063,6 +24202,10 @@ int main(int argc, char** argv) {
                         early_eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                     }
                     if (!early_eos && (produced_n + (int64_t) (a + 1) < cap_now())) {
+                        if (!compact_df2_tree_taps()) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
                         if (use_df2) {
                             df2.note_rows(window.data(), a + 1, p);
                             df2_noted = true;
@@ -24085,12 +24228,15 @@ int main(int argc, char** argv) {
                     auto usnap = snapshot_usage();
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
                 }
-                if (!ver.commit(a + 1, err)) {
+                const bool commit_ok = can_tree ? ver.commit_slots(tree_acc.data(), a + 1, err)
+                                                : ver.commit(a + 1, err);
+                if (!commit_ok) {
                     exit_if_gpu_fatal(err);
                     if (adapt_thr.joinable()) adapt_thr.join();
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
+                if (can_tree) ver.clear_tree_window();
                 if (nonfinite_hit(ver, first_window ? "first decode" : "decode")) {   // #879: none of its tokens goes out
                     if (adapt_thr.joinable()) adapt_thr.join();
                     if (!adapt_ok) {
@@ -24153,6 +24299,13 @@ int main(int argc, char** argv) {
                     mtp.set_draft_history(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), outv[(size_t) a]);
                 generation = {};   // a skipped or failed production must not expose an older q view
 #if defined(STRATA_HAVE_DFLASH2)
+                if (can_tree && !tree_linear && !df2_tap_compacted) {
+                    if (!compact_df2_tree_taps()) {
+                        if (adapt_thr.joinable()) adapt_thr.join();
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
+                }
                 // The request ends here, so no draft follows and the window's committed rows would never reach the drafter's ring or its log: every turn would
                 // leave a hole of a + 1 positions behind it, which a later turn that resumes after this one finds blank (and cannot rebuild). Update them now.
                 static const bool df2_end_update = std::getenv("STRATA_DF2_END_UPDATE") == nullptr || std::getenv("STRATA_DF2_END_UPDATE")[0] != '0';   // =0: the pre-fix behaviour (diagnostics)
@@ -24171,7 +24324,15 @@ int main(int argc, char** argv) {
                         df2_early.active = false;
                         int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                         float pp[strata::core::Dflash2Drafter::kDrafts];
-                        drafted = df2.draft_finish(dd, pp, err);
+                        tree_draft_ready = false;
+                        if (df2_tree_on) {
+                            const int tree_cap = (int) std::clamp<int64_t>((cap_now() - produced_n) + 1, 1, std::min<int>(S_mtp, 8));
+                            const float* tp = df2_win_taps(a + 1, err);
+                            drafted = tp != nullptr && df2.draft_tree(tp, a + 1, p, outv[(size_t) a], tree_cap, 0.72f, 0.24f, td_tree, dd, pp, err);
+                            if (drafted) tree_draft_ready = true;
+                        } else {
+                            drafted = df2.draft_finish(dd, pp, err);
+                        }
                         if (drafted) {
                             for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) {
                                 drafts[i] = dd[i];
@@ -24284,6 +24445,11 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata draft: request %lld drafter=%s window<=%d tokens=%lld rounds=%lld decode_ms=%.1f keep_ms=%.1f (%.3f per round)\n",
                              (long long) ++draft_req_count, req_df2 ? "dflash2" : "mtp", S_mtp, (long long) produced_n, (long long) (rounds - rounds_at_start),
                              decode_ms, keep_ms, rounds > rounds_at_start ? keep_ms / (double) (rounds - rounds_at_start) : 0.0);
+#if defined(STRATA_HAVE_DFLASH2)
+            if (df2_tree_windows > 0)
+                std::fprintf(stderr, "strata serve: df2 tree: %lld tree windows, %lld Branch-B wins (+%lld tokens rescued)\n",
+                             (long long) df2_tree_windows, (long long) df2_tree_b_wins, (long long) df2_tree_b_rescued);
+#endif
             // --draft-costs: at a request's end, a learning stretch that is long enough becomes this machine's table (from the next request
             // on); one that looks disturbed (a load beside the engine, a stall) is dropped and learned again
             if (dc_learning && policy.learning()) {

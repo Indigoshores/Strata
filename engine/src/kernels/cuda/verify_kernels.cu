@@ -55,16 +55,29 @@ __device__ __forceinline__ void vk_sync_lds() {
 // `commit` (one token): the history then keeps it - [hist1, hist2, x_0], each thread its channel's, after reading them
 __device__ __forceinline__ void gdn_conv_l2_body(const int bx, const int by, float* hist, const float* __restrict__ qkv,
                                                               const float* __restrict__ w, float* __restrict__ h,
-                                                              int C, int qk_heads, float eps, int t_begin, bool commit) {
+                                                              int C, int qk_heads, float eps, int t_begin, bool commit,
+                                                              const int32_t* __restrict__ tree_parent = nullptr) {
     __shared__ float part[S / 32];
     const int t = t_begin + by;
     const int c = bx * S + threadIdx.x;
-    // the window of token t: [hist0, hist1, hist2, x_0, ..., x_t], its last four entries
+    // the window of token t: [hist0, hist1, hist2, x_0, ..., x_t], its last four entries (or tree ancestor walk)
     float win[3];
+    if (tree_parent != nullptr && t > 0) {
+        const int p0 = tree_parent[t];
+        const int p1 = p0 >= 0 ? tree_parent[p0] : p0 - 1;
+        const int p2 = p1 >= 0 ? tree_parent[p1] : p1 - 1;
+        const int anc[3] = {p2, p1, p0};
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        const int src = t + j;          // index into [hist(3) | x...]
-        win[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
+        for (int j = 0; j < 3; ++j) {
+            const int idx = anc[j];
+            win[j] = idx < 0 ? hist[c * 3 + (3 + idx)] : qkv[(size_t) idx * C + c];
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int src = t + j;          // index into [hist(3) | x...]
+            win[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
+        }
     }
     const float v0 = win[0], v1 = win[1], v2 = win[2], x = qkv[(size_t) t * C + c];
     if (commit) {
@@ -87,8 +100,9 @@ __device__ __forceinline__ void gdn_conv_l2_body(const int bx, const int by, flo
 
 __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(float* hist, const float* __restrict__ qkv,
                                                               const float* __restrict__ w, float* __restrict__ h,
-                                                              int C, int qk_heads, float eps, int t_begin, bool commit) {
-    gdn_conv_l2_body(blockIdx.x, blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
+                                                              int C, int qk_heads, float eps, int t_begin, bool commit,
+                                                              const int32_t* __restrict__ tree_parent) {
+    gdn_conv_l2_body(blockIdx.x, blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit, tree_parent);
 }
 
 __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
@@ -230,10 +244,11 @@ __global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks, float* 
                                                         float eps, int t_begin, bool commit, const float* __restrict__ x,
                                                         const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
                                                         const float* __restrict__ dt, const float* __restrict__ ssm_a,
-                                                        float* __restrict__ gate, float* __restrict__ beta, int n, int h_v, int T) {
+                                                        float* __restrict__ gate, float* __restrict__ beta, int n, int h_v, int T,
+                                                        const int32_t* __restrict__ tree_parent = nullptr) {
     const int ab_blocks = (2 * h_v + 1) / 2;   // the a/b blocks first: their dot chain is the longer one, so it starts with the first wave
     if ((int) blockIdx.x >= ab_blocks) {
-        gdn_conv_l2_body((int) blockIdx.x - ab_blocks, (int) blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
+        gdn_conv_l2_body((int) blockIdx.x - ab_blocks, (int) blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit, tree_parent);
     } else if (blockIdx.y == 0 && threadIdx.x < 64) {
         gdn_ab_body<MAX_T, EXACT_T>((int) blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T);
     }
@@ -1258,21 +1273,22 @@ void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream) {
 }
 
 void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
-                       int qk_heads, float eps, int n_tok, void* stream, int t_begin, bool commit) {
+                       int qk_heads, float eps, int n_tok, void* stream, int t_begin, bool commit,
+                       const int32_t* tree_parent) {
     if (!history || !qkv || !conv_w || !h || channels % S != 0 || n_tok < 1 || n_tok > kVerifyMaxT ||
         (commit && (n_tok != 1 || t_begin != 0))) {
         std::fprintf(stderr, "gdn_conv_l2_multi: invalid arguments\n");
         std::exit(1);
     }
     gdn_conv_l2_multi_kernel<<<dim3((unsigned) (channels / S), (unsigned) n_tok), S, 0, (cudaStream_t) stream>>>(
-        const_cast<float*>(history), qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit);
+        const_cast<float*>(history), qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, tree_parent);
     check("gdn_conv_l2_multi");
 }
 
 void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
                        float eps, int n_tok, int t_begin, bool commit, const float* x, const uint16_t* w_alpha,
                        const uint16_t* w_beta, const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd,
-                       int h_v, void* stream) {
+                       int h_v, void* stream, const int32_t* tree_parent) {
     if (!history || !qkv || !conv_w || !h || channels % S != 0 || n_tok < 1 || n_tok > kVerifyMaxT || n_embd % 8 != 0 ||
         (commit && (n_tok != 1 || t_begin != 0))) {
         std::fprintf(stderr, "gdn_conv_ab_multi: invalid arguments\n");
@@ -1283,14 +1299,14 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
     cudaStream_t st = (cudaStream_t) stream;
     float* hist = const_cast<float*>(history);
     switch (n_tok) {
-        case 1: gdn_conv_ab_kernel<1, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-        case 2: gdn_conv_ab_kernel<2, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-        case 3: gdn_conv_ab_kernel<3, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-        case 4: gdn_conv_ab_kernel<4, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-        case 5: gdn_conv_ab_kernel<5, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-        case 6: gdn_conv_ab_kernel<6, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-        case 7: case 8: gdn_conv_ab_kernel<kVerifyNarrowT, false><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-        default: gdn_conv_ab_kernel<kVerifyMaxT, false><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+        case 1: gdn_conv_ab_kernel<1, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, tree_parent); break;
+        case 2: gdn_conv_ab_kernel<2, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, tree_parent); break;
+        case 3: gdn_conv_ab_kernel<3, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, tree_parent); break;
+        case 4: gdn_conv_ab_kernel<4, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, tree_parent); break;
+        case 5: gdn_conv_ab_kernel<5, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, tree_parent); break;
+        case 6: gdn_conv_ab_kernel<6, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, tree_parent); break;
+        case 7: case 8: gdn_conv_ab_kernel<kVerifyNarrowT, false><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, tree_parent); break;
+        default: gdn_conv_ab_kernel<kVerifyMaxT, false><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, tree_parent); break;
     }
     check("gdn_conv_ab_multi");
 }
@@ -2618,5 +2634,381 @@ bool pdl_launch_ok(const void* kernel, cudaStream_t stream) {
 #endif
 }
 #endif
+
+// ==================== Tree Speculative Verification Kernels (STRATA_DF2_TREE=1) ====================
+
+namespace {
+
+__global__ void compact_tree_slots_kernel(float* __restrict__ dst, const float* __restrict__ src,
+                                          int64_t stride, const int32_t* __restrict__ accepted_slots, int n_keep) {
+    const int i = blockIdx.y;
+    if (i >= n_keep) return;
+    const int slot = accepted_slots[i];
+    if (slot < 0 || slot == i) return;
+    const float* s = src + (size_t) slot * stride;
+    float* d = dst + (size_t) i * stride;
+    for (int64_t j = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; j < stride; j += (int64_t) gridDim.x * blockDim.x) {
+        d[j] = s[j];
+    }
+}
+
+__global__ void compact_tree_gdn_layers_kernel(float* __restrict__ qkv, float* __restrict__ h, float* __restrict__ gate,
+                                               float* __restrict__ beta, int C, int HV, int MT, int n_layers,
+                                               const int32_t* __restrict__ accepted_slots, int n_keep) {
+    const int l = blockIdx.z;
+    const int i = blockIdx.y;
+    if (l >= n_layers || i >= n_keep) return;
+    const int slot = accepted_slots[i];
+    if (slot < 0 || slot == i) return;
+
+    float* qkv_l = qkv + (size_t) l * MT * C;
+    float* h_l = h + (size_t) l * MT * C;
+    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < C; c += gridDim.x * blockDim.x) {
+        qkv_l[i * C + c] = qkv_l[slot * C + c];
+        h_l[i * C + c] = h_l[slot * C + c];
+    }
+    if (blockIdx.x == 0) {
+        float* gate_l = gate + (size_t) l * MT * HV;
+        float* beta_l = beta + (size_t) l * MT * HV;
+        for (int v = threadIdx.x; v < HV; v += blockDim.x) {
+            gate_l[i * HV + v] = gate_l[slot * HV + v];
+            beta_l[i * HV + v] = beta_l[slot * HV + v];
+        }
+    }
+}
+
+__global__ void compact_tree_qsa_indexer_kernel(float* __restrict__ idx_raw, int ID, int MT, int n_layers,
+                                                const int32_t* __restrict__ accepted_slots, int n_keep) {
+    const int l = blockIdx.z;
+    const int i = blockIdx.y;
+    if (l >= n_layers || i >= n_keep) return;
+    const int slot = accepted_slots[i];
+    if (slot < 0 || slot == i) return;
+    float* idx_l = idx_raw + (size_t) l * MT * ID;
+    for (int d = blockIdx.x * blockDim.x + threadIdx.x; d < ID; d += gridDim.x * blockDim.x) {
+        idx_l[i * ID + d] = idx_l[slot * ID + d];
+    }
+}
+
+template <bool ALL_OUT, bool Q>
+__global__ void __launch_bounds__(S * RG) gdn_step_norm_tree_kernel(float* __restrict__ state,
+                                                                    const float* __restrict__ hbuf, int C,
+                                                                    const float* __restrict__ gate,
+                                                                    const float* __restrict__ beta,
+                                                                    const float* __restrict__ z,
+                                                                    const float* __restrict__ gamma, float eps,
+                                                                    float* __restrict__ y, int h_k, int h_v, int T,
+                                                                    const int32_t* __restrict__ parent_slot,
+                                                                    int t_out_begin, GdnQ81* __restrict__ xq) {
+    __shared__ float sk[2][S], sq[2][S];
+    __shared__ float red_kv[RG][S];
+    __shared__ float red_o[RG][S];
+    __shared__ float wsum[S / 32];
+    const int head = blockIdx.x;
+    const int col = threadIdx.x;
+    const int rg = threadIdx.y;
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+    const int n = T;
+    float s[RPG];
+    float s_fork[RPG];
+    float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = ALL_OUT ? __ldg(&base[r * row_stride]) : base[r * row_stride];
+    const float gam = (rg == 0) ? gamma[col] : 0.0f;
+    if (n > 0 && (rg == 0 || (rg == 1 && (ALL_OUT || 0 >= t_out_begin)))) {
+        const float kq0 = hbuf[(rg == 0 ? qk : 0) + qh * S + col];
+        if (rg == 0) sk[0][col] = kq0;
+        else sq[0][col] = kq0;
+    }
+    int fork_root = -1;
+    if (parent_slot != nullptr) {
+        for (int u = 1; u < n; ++u) {
+            const int pu = parent_slot[u];
+            if (pu >= 0 && pu != u - 1) { fork_root = pu; break; }
+        }
+    }
+    for (int t = 0; t < n; ++t) {
+        if (parent_slot != nullptr && t > 0) {
+            const int p = parent_slot[t];
+            if (p == fork_root && p != t - 1) {
+#pragma unroll
+                for (int r = 0; r < RPG; ++r) s[r] = s_fork[r];
+            }
+        }
+        const int cur = t & 1, nxt = (t + 1) & 1;
+        const float* ht = hbuf + (size_t) t * C;
+        const bool need_out = ALL_OUT || (t >= t_out_begin);
+        vk_sync_lds();
+        const bool load_kq = (t + 1 < n) && (rg == 0 || (rg == 1 && (ALL_OUT || (t + 1 >= t_out_begin))));
+        float kq_next = 0.0f;
+        if (load_kq) {
+            const float* ht_next = ht + C;
+            kq_next = ht_next[(rg == 0 ? qk : 0) + qh * S + col];
+        }
+        const float vt = ht[2 * qk + head * S + col];
+        const float g = __expf(gate[(size_t) t * h_v + head]);
+        const float bt = beta[(size_t) t * h_v + head];
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[cur][rg * RPG + r], kv);
+        red_kv[rg][col] = kv;
+        if (load_kq) {
+            if (rg == 0) sk[nxt][col] = kq_next;
+            else sq[nxt][col] = kq_next;
+        }
+        vk_sync_lds();
+        const float kv_col = red_kv[0][col] + red_kv[1][col] + red_kv[2][col] + red_kv[3][col];
+        const float delta = (vt - g * kv_col) * bt;
+        if (!need_out) {
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
+            if (t == fork_root) {
+#pragma unroll
+                for (int r = 0; r < RPG; ++r) s_fork[r] = s[r];
+            }
+            continue;
+        }
+        const float zz = (rg == 0) ? z[(size_t) t * value_dim + head * S + col] : 0.0f;
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[cur][rg * RPG + r], o);
+        }
+        if (t == fork_root) {
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) s_fork[r] = s[r];
+        }
+        red_o[rg][col] = o;
+        vk_sync_lds();
+        float oc = 0.0f, sq_part = 0.0f;
+        if (rg == 0) {
+            oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) * rsqrtf((float) S);
+            sq_part = oc * oc;
+        }
+        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+        if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = sq_part;
+        vk_sync_lds();
+        if (rg == 0) {
+            const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+            const float scale = rsqrtf(ss / (float) S + eps);
+            const float yv = oc * scale * gam * (1.0f / (1.0f + __expf(-zz)));
+            y[(size_t) t * value_dim + head * S + col] = yv;
+            if constexpr (Q) gdn_q8_1_store(xq, (size_t) (t - t_out_begin) * value_dim + head * S + col, yv);
+        }
+    }
+}
+
+__global__ void qsa_tree_remap_sel_kernel(int32_t* __restrict__ sel, const int32_t* __restrict__ step,
+                                          const int32_t* __restrict__ kv_step, const int32_t* __restrict__ tree_parent,
+                                          int tb, int64_t cap) {
+    const int t = tb + (int) blockIdx.y;
+    int anc_log[kVerifyMaxT];
+    int anc_phys[kVerifyMaxT];
+    int n_anc = 0;
+    for (int cur = t; cur > 0 && n_anc < kVerifyMaxT; cur = tree_parent[cur]) {
+        const int lp = step[cur * 4];
+        const int pp = kv_step[cur * 4];
+        if (lp != pp) {
+            anc_log[n_anc] = lp;
+            anc_phys[n_anc] = pp;
+            ++n_anc;
+        }
+    }
+    if (n_anc == 0) return;
+    const int width = step[t * 4 + 3];
+    int32_t* row = sel + (size_t) t * cap;
+    for (int j = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x; j < width;
+         j += (int) gridDim.x * (int) blockDim.x) {
+        const int32_t c = row[j];
+        for (int a = 0; a < n_anc; ++a) {
+            if (c == anc_log[a]) {
+                row[j] = anc_phys[a];
+                break;
+            }
+        }
+    }
+}
+
+__global__ void ple_tree_restore_hist_kernel(float* __restrict__ hist, const float* __restrict__ hist_snap,
+                                             const int32_t* __restrict__ tree_parent, int slot, int64_t stride) {
+    const int p = tree_parent[slot];
+    if (p < 0 || p == slot - 1) return;
+    const float* src = hist_snap + (size_t) p * stride;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < stride;
+         i += (int64_t) gridDim.x * blockDim.x) {
+        hist[i] = src[i];
+    }
+}
+
+__global__ void copy_qsa_kv_cell_q8_kernel(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
+                                           const int32_t* __restrict__ page_table, int64_t dst_pos, int64_t src_pos,
+                                           int kv_heads, int head_dim, int page_size,
+                                           int8_t* hk_q, int8_t* hv_q, uint16_t* hk_scale, uint16_t* hv_scale) {
+    const int h = (int) blockIdx.x;
+    const int d = (int) threadIdx.x;
+    if (h >= kv_heads || d >= head_dim) return;
+    const int groups = head_dim / 64;
+    const long long src_page = (long long) page_table[src_pos / page_size];
+    const long long dst_page = (long long) page_table[dst_pos / page_size];
+    if (src_page >= 0 && dst_page >= 0) {
+        const long long srow = (src_page * kv_heads + h) * page_size + (src_pos % page_size);
+        const long long drow = (dst_page * kv_heads + h) * page_size + (dst_pos % page_size);
+        if (k_q) k_q[drow * head_dim + d] = k_q[srow * head_dim + d];
+        if (v_q && v_q != k_q) v_q[drow * head_dim + d] = v_q[srow * head_dim + d];
+        if (d < groups) {
+            if (k_scale) k_scale[drow * groups + d] = k_scale[srow * groups + d];
+            if (v_scale && v_scale != k_scale) v_scale[drow * groups + d] = v_scale[srow * groups + d];
+        }
+    }
+    if (hk_q || hv_q) {
+        const long long hsrow = ((src_pos / page_size) * kv_heads + h) * page_size + (src_pos % page_size);
+        const long long hdrow = ((dst_pos / page_size) * kv_heads + h) * page_size + (dst_pos % page_size);
+        if (hk_q) hk_q[hdrow * head_dim + d] = hk_q[hsrow * head_dim + d];
+        if (hv_q && hv_q != hk_q) hv_q[hdrow * head_dim + d] = hv_q[hsrow * head_dim + d];
+        if (d < groups) {
+            if (hk_scale) hk_scale[hdrow * groups + d] = hk_scale[hsrow * groups + d];
+            if (hv_scale && hv_scale != hk_scale) hv_scale[hdrow * groups + d] = hv_scale[hsrow * groups + d];
+        }
+    }
+}
+
+__global__ void copy_qsa_kv_cell_q4_kernel(uint8_t* k_q4, uint8_t* v_q4, const int32_t* __restrict__ page_table,
+                                           int64_t dst_pos, int64_t src_pos, int kv_heads, int row_bytes, int page_size,
+                                           uint8_t* hk_q4, uint8_t* hv_q4) {
+    const int h = (int) blockIdx.x;
+    const int b = (int) threadIdx.x;
+    if (h >= kv_heads || b >= row_bytes) return;
+    const long long src_page = (long long) page_table[src_pos / page_size];
+    const long long dst_page = (long long) page_table[dst_pos / page_size];
+    if (src_page >= 0 && dst_page >= 0) {
+        const long long srow = (src_page * kv_heads + h) * page_size + (src_pos % page_size);
+        const long long drow = (dst_page * kv_heads + h) * page_size + (dst_pos % page_size);
+        if (k_q4) k_q4[drow * row_bytes + b] = k_q4[srow * row_bytes + b];
+        if (v_q4 && v_q4 != k_q4) v_q4[drow * row_bytes + b] = v_q4[srow * row_bytes + b];
+    }
+    if (hk_q4 || hv_q4) {
+        const long long hsrow = ((src_pos / page_size) * kv_heads + h) * page_size + (src_pos % page_size);
+        const long long hdrow = ((dst_pos / page_size) * kv_heads + h) * page_size + (dst_pos % page_size);
+        if (hk_q4) hk_q4[hdrow * row_bytes + b] = hk_q4[hsrow * row_bytes + b];
+        if (hv_q4 && hv_q4 != hk_q4) hv_q4[hdrow * row_bytes + b] = hv_q4[hsrow * row_bytes + b];
+    }
+}
+
+__global__ void copy_qsa_kv_cell_f16_kernel(uint16_t* k_pool, uint16_t* v_pool, const int32_t* __restrict__ page_table,
+                                            int64_t dst_pos, int64_t src_pos, int kv_heads, int head_dim, int page_size,
+                                            uint16_t* hk_pool, uint16_t* hv_pool) {
+    const int h = (int) blockIdx.x;
+    const int d = (int) threadIdx.x;
+    if (h >= kv_heads || d >= head_dim) return;
+    const long long src_page = (long long) page_table[src_pos / page_size];
+    const long long dst_page = (long long) page_table[dst_pos / page_size];
+    if (src_page >= 0 && dst_page >= 0) {
+        const long long srow = (src_page * kv_heads + h) * page_size + (src_pos % page_size);
+        const long long drow = (dst_page * kv_heads + h) * page_size + (dst_pos % page_size);
+        if (k_pool) k_pool[drow * head_dim + d] = k_pool[srow * head_dim + d];
+        if (v_pool && v_pool != k_pool) v_pool[drow * head_dim + d] = v_pool[srow * head_dim + d];
+    }
+    if (hk_pool || hv_pool) {
+        const long long hsrow = ((src_pos / page_size) * kv_heads + h) * page_size + (src_pos % page_size);
+        const long long hdrow = ((dst_pos / page_size) * kv_heads + h) * page_size + (dst_pos % page_size);
+        if (hk_pool) hk_pool[hdrow * head_dim + d] = hk_pool[hsrow * head_dim + d];
+        if (hv_pool && hv_pool != hk_pool) hv_pool[hdrow * head_dim + d] = hv_pool[hsrow * head_dim + d];
+    }
+}
+
+}  // namespace
+
+void compact_tree_slots(float* dst, const float* src, int64_t stride, const int32_t* accepted_slots, int n_keep,
+                        void* stream) {
+    if (n_keep <= 0 || stride <= 0 || dst == nullptr || src == nullptr || accepted_slots == nullptr) return;
+    const unsigned blocks = (unsigned) std::min<int64_t>((stride + 255) / 256, 64);
+    compact_tree_slots_kernel<<<dim3(blocks, (unsigned) n_keep), 256, 0, (cudaStream_t) stream>>>(
+        dst, src, stride, accepted_slots, n_keep);
+    check("compact_tree_slots");
+}
+
+void compact_tree_gdn_layers(float* qkv, float* h, float* gate, float* beta, int C, int HV, int MT, int n_layers,
+                             const int32_t* accepted_slots, int n_keep, void* stream) {
+    if (n_layers <= 0 || n_keep <= 0 || C <= 0 || HV <= 0 || accepted_slots == nullptr) return;
+    const unsigned blocks = (unsigned) std::min<int>((C + 255) / 256, 64);
+    compact_tree_gdn_layers_kernel<<<dim3(blocks, (unsigned) n_keep, (unsigned) n_layers), 256, 0,
+                                     (cudaStream_t) stream>>>(qkv, h, gate, beta, C, HV, MT, n_layers,
+                                                              accepted_slots, n_keep);
+    check("compact_tree_gdn_layers");
+}
+
+void compact_tree_qsa_indexer(float* idx_raw, int ID, int MT, int n_layers, const int32_t* accepted_slots, int n_keep,
+                              void* stream) {
+    if (n_layers <= 0 || n_keep <= 0 || ID <= 0 || accepted_slots == nullptr) return;
+    const unsigned blocks = (unsigned) std::min<int>((ID + 255) / 256, 64);
+    compact_tree_qsa_indexer_kernel<<<dim3(blocks, (unsigned) n_keep, (unsigned) n_layers), 256, 0,
+                                      (cudaStream_t) stream>>>(idx_raw, ID, MT, n_layers, accepted_slots, n_keep);
+    check("compact_tree_qsa_indexer");
+}
+
+void gdn_step_norm_tree(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
+                        const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
+                        const int32_t* parent_slot, void* stream, int t_out_begin, void* xq_out) {
+    GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);
+    const dim3 g1((unsigned) h_v), b1(S, RG);
+    if (xq && t_out_begin < n_tok) {
+        gdn_step_norm_tree_kernel<true, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+            state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, parent_slot, t_out_begin, xq);
+    } else {
+        gdn_step_norm_tree_kernel<true, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
+            state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, parent_slot, t_out_begin, nullptr);
+    }
+    check("gdn_step_norm_tree");
+}
+
+void qsa_tree_remap_sel(int32_t* sel, const int32_t* step, const int32_t* kv_step, const int32_t* tree_parent,
+                        int n_rows, int tb, int64_t cap, void* stream) {
+    if (n_rows <= 0 || sel == nullptr || step == nullptr || kv_step == nullptr || tree_parent == nullptr) return;
+    qsa_tree_remap_sel_kernel<<<dim3(4u, (unsigned) n_rows), 256, 0, (cudaStream_t) stream>>>(
+        sel, step, kv_step, tree_parent, tb, cap);
+    check("qsa_tree_remap_sel");
+}
+
+void ple_tree_restore_hist(float* hist, const float* hist_snap, const int32_t* tree_parent, int slot, int64_t stride,
+                           void* stream) {
+    if (slot <= 0 || stride <= 0 || hist == nullptr || hist_snap == nullptr || tree_parent == nullptr) return;
+    const unsigned blocks = (unsigned) std::min<int64_t>((stride + 255) / 256, 64);
+    ple_tree_restore_hist_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(hist, hist_snap, tree_parent, slot, stride);
+    check("ple_tree_restore_hist");
+}
+
+void copy_qsa_kv_cell_q8(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
+                         const int32_t* page_table, int64_t dst_pos, int64_t src_pos,
+                         int kv_heads, int head_dim, int page_size, void* stream,
+                         int8_t* hk_q, int8_t* hv_q, uint16_t* hk_scale, uint16_t* hv_scale) {
+    if (dst_pos == src_pos || kv_heads <= 0 || head_dim <= 0 || page_table == nullptr) return;
+    copy_qsa_kv_cell_q8_kernel<<<(unsigned) kv_heads, (unsigned) head_dim, 0, (cudaStream_t) stream>>>(
+        k_q, v_q, k_scale, v_scale, page_table, dst_pos, src_pos, kv_heads, head_dim, page_size,
+        hk_q, hv_q, hk_scale, hv_scale);
+    check("copy_qsa_kv_cell_q8");
+}
+
+void copy_qsa_kv_cell_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table,
+                         int64_t dst_pos, int64_t src_pos, int kv_heads, int head_dim, int page_size,
+                         void* stream, uint8_t* hk_q4, uint8_t* hv_q4) {
+    const int row_bytes = (head_dim / 32) * 18;
+    if (dst_pos == src_pos || kv_heads <= 0 || row_bytes <= 0 || page_table == nullptr) return;
+    copy_qsa_kv_cell_q4_kernel<<<(unsigned) kv_heads, (unsigned) row_bytes, 0, (cudaStream_t) stream>>>(
+        k_q4, v_q4, page_table, dst_pos, src_pos, kv_heads, row_bytes, page_size, hk_q4, hv_q4);
+    check("copy_qsa_kv_cell_q4");
+}
+
+void copy_qsa_kv_cell_f16(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table,
+                          int64_t dst_pos, int64_t src_pos, int kv_heads, int head_dim, int page_size,
+                          void* stream, uint16_t* hk_pool, uint16_t* hv_pool) {
+    if (dst_pos == src_pos || kv_heads <= 0 || head_dim <= 0 || page_table == nullptr) return;
+    copy_qsa_kv_cell_f16_kernel<<<(unsigned) kv_heads, (unsigned) head_dim, 0, (cudaStream_t) stream>>>(
+        k_pool, v_pool, page_table, dst_pos, src_pos, kv_heads, head_dim, page_size, hk_pool, hv_pool);
+    check("copy_qsa_kv_cell_f16");
+}
 
 }  // namespace strata::kernels

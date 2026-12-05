@@ -275,6 +275,14 @@ public:
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
     bool commit(int n_keep, std::string& err);
 
+    /// Tree speculative verification (STRATA_DF2_TREE=1): configure single-fork tree topology for the next run().
+    void set_tree_window(const int32_t* pos_offsets, const int32_t* parent_slot, const uint32_t* attn_mask, int n_tokens);
+    void clear_tree_window();
+    bool tree_active() const { return tree_active_; }
+    /// Commit selected slots from tree verification. Linear prefixes forward to commit(n_keep, err);
+    /// non-linear Branch B paths compact GDN/QSA state and KV cells before committing.
+    bool commit_slots(const int32_t* accepted_slots, int n_keep, std::string& err);
+
     /// Is the last window's state change still undone (only `commit` / `pl_commit_async` advances it)?  False for a one-token
     /// window that advanced the state itself (see commit), and on every stage of a chain.  serve_skip_stopped_window asks this
     /// before it drops a window nobody will read.
@@ -769,6 +777,9 @@ private:
     cudaGraphExec_t exec_[2][strata::kernels::kVerifyLongT + 1] = {};
     cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
     bool launched_[2][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
+    cudaGraphExec_t exec_tree_[2][9] = {};
+    cudaGraphExec_t exec_tree_nr_[2][9] = {};
+    bool launched_tree_[2][9] = {}, launched_tree_nr_[2][9] = {};
     int sel_long_ = 0;
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
     // mixer's projections, joined before the recurrence / the attention
@@ -783,6 +794,8 @@ private:
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
     int32_t* h_step_ = nullptr;  int32_t* m_step_ = nullptr;    // T * kStepCount
+    int32_t* h_kv_step_ = nullptr; int32_t* m_kv_step_ = nullptr; // T * kStepCount (physical KV cell per slot)
+    int32_t* h_idx_pos_ = nullptr; int32_t* m_idx_pos_ = nullptr; // T (indexer append pos; -1 on tree branch slots)
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
     float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
@@ -865,7 +878,7 @@ private:
 
     // device
     void* arena_ = nullptr;
-    int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
+    int32_t *tok_ = nullptr, *step_ = nullptr, *kv_step_ = nullptr, *idx_pos_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
 #ifdef STRATA_WITH_LOOP
     float *R_anchor_ = nullptr, *R_mprev_ = nullptr, *R_m0_ = nullptr;   // Looped adapter residual checkpoints
@@ -904,6 +917,13 @@ private:
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+
+    // Tree speculative verification state (STRATA_DF2_TREE=1)
+    bool tree_active_ = false;
+    int tree_n_ = 0;
+    int32_t* h_tree_pos_ = nullptr;     int32_t* m_tree_pos_ = nullptr;
+    int32_t* h_tree_parent_ = nullptr;  int32_t* m_tree_parent_ = nullptr;
+    uint32_t* h_tree_mask_ = nullptr;   uint32_t* m_tree_mask_ = nullptr;
 };
 
 }  // namespace strata::core

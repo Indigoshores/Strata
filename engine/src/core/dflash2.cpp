@@ -4,6 +4,7 @@
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/weights.hpp"
+#include "strata/spec/window_rule.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -425,6 +426,8 @@ bool Dflash2Drafter::alloc(std::string& err) {
     h_out_ = (int32_t*) hd;
     out_tok_ = (int32_t*) dd;            // the select kernel writes the 7 picks here (host-visible) ...
     out_prob_ = (float*) dd + 16;        // ... and their probabilities at +16 ints
+    out_tok2_ = (int32_t*) dd + 32;      // ... 2nd-best picks at +32 ints ...
+    out_prob2_ = (float*) dd + 48;       // ... and their probabilities at +48 ints
     rt_blk_ = rt_ctx_ + B * 128;
     cudaMemset(rt_ctx_, 0, 2 * B * 128 * 4);
     kernels::df2_rope_inv(theta_, rope_inv_, nullptr);
@@ -752,7 +755,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         stamp("gemm:candidate_selector.hidden_projection");
         df2_select(hsel_, topval_, toptok_, reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
                    reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off), rank_, ndraft_, d_meta_ + 16, out_tok_,
-                   out_prob_, cs, find("candidate_selector.predecessor_codebook").dtype == "q4_0");
+                   out_prob_, cs, find("candidate_selector.predecessor_codebook").dtype == "q4_0", out_tok2_, out_prob2_);
     } catch (const std::exception& e) {
         err = e.what();
         return false;
@@ -1322,6 +1325,164 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     return draft_launch(taps, n_new, pos0, anchor, err) && draft_finish(drafts, probs, err);
 }
 
+bool Dflash2Drafter::draft_tree(const float* taps, int n_new, int64_t pos0, int32_t anchor, int cap,
+                                float branch_thresh, float min_alt_prob, TreeDraft& td_tree,
+                                int32_t* drafts, float* dprob, std::string& err,
+                                const double* cost_tbl, double ema_acc) {
+    td_tree = TreeDraft{};
+    bool ok = false;
+    if (launched_) {
+        if (launch_n_ == n_new && launch_pos0_ == pos0 &&
+            (taps == nullptr || graph_taps_ == nullptr || graph_taps_ == taps)) {
+            ok = draft_finish(drafts, dprob, err);
+        } else {
+            if (!draft_finish(drafts, dprob, err)) return false;
+            ok = draft(taps, n_new, pos0, anchor, drafts, dprob, err);
+        }
+    } else {
+        ok = draft(taps, n_new, pos0, anchor, drafts, dprob, err);
+    }
+    if (!ok) return false;
+    cap = std::min(cap, 8);
+    if (cap < 1) { err = "dflash2: draft_tree cap < 1"; return false; }
+
+    td_tree.tokens[0] = anchor;
+    td_tree.pos_offsets[0] = 0;
+    td_tree.parent_slot[0] = -1;
+    td_tree.attn_mask[0] = 0x01u;
+    td_tree.probs[0] = 1.0f;
+
+    const int avail = std::min(cap - 1, ndraft_);
+    auto fill_linear = [&](int n_lin_req) {
+        const int n_lin = std::clamp(n_lin_req, 0, avail);
+        for (int j = 0; j < n_lin; ++j) {
+            const int slot = 1 + j;
+            td_tree.tokens[slot] = drafts[j];
+            td_tree.pos_offsets[slot] = j + 1;
+            td_tree.parent_slot[slot] = j;
+            td_tree.attn_mask[slot] = td_tree.attn_mask[j] | (1u << slot);
+            td_tree.probs[slot] = dprob ? dprob[j] : 1.0f;
+        }
+        td_tree.total_tokens = 1 + n_lin;
+        td_tree.branch_start = 0;
+        td_tree.branch_root_slot = 0;
+    };
+
+    if (avail < 2 || cap < 3) {
+        fill_linear(avail);
+        return true;
+    }
+
+    static const float env_thresh = [] {
+        const char* e = std::getenv("STRATA_DF2_TREE_THRESH");
+        return e != nullptr && e[0] != '\0' ? (float) std::atof(e) : -1.0f;
+    }();
+    static const float env_alt = [] {
+        const char* e = std::getenv("STRATA_DF2_TREE_MIN_ALT");
+        return e != nullptr && e[0] != '\0' ? (float) std::atof(e) : -1.0f;
+    }();
+    static const float env_min_gain = [] {
+        const char* e = std::getenv("STRATA_DF2_TREE_MIN_GAIN");
+        return e != nullptr && e[0] != '\0' ? (float) std::atof(e) : 0.18f;
+    }();
+    static const bool allow_b1 = [] {
+        const char* e = std::getenv("STRATA_DF2_TREE_B1");
+        return e == nullptr || e[0] == '\0' || e[0] != '0';
+    }();
+
+    const float eff_th = (env_thresh >= 0.0f) ? env_thresh : std::min(branch_thresh, 0.62f);
+    const float eff_alt = (env_alt >= 0.0f) ? env_alt : std::min(min_alt_prob, 0.18f);
+
+    int L_full = avail;
+    if (dprob != nullptr) {
+        const int df2_adapt = strata::spec::df2_adaptive_mode();
+        const int df2_marg = strata::spec::df2_marginal_env();
+        if (df2_adapt == 4) {
+            L_full = strata::spec::choose_df2_uma_window(std::min(cap, avail + 1), ema_acc, dprob, pos0) - 1;
+        } else if (df2_marg > 0) {
+            L_full = strata::spec::choose_df2_marginal_window(
+                         std::min(cap, avail + 1), dprob, 0.0, cost_tbl,
+                         strata::spec::df2_marginal_base_ms(), strata::spec::df2_marginal_slope_ms(),
+                         strata::spec::df2_marginal_floor()) - 1;
+        } else {
+            L_full = 0;
+            double chain = 1.0;
+            while (L_full < avail && (chain *= (double) dprob[L_full]) >= 0.35) ++L_full;
+        }
+        L_full = std::clamp(L_full, 0, avail);
+    }
+
+    // Strictly single-fork selection: gdn_step_norm_tree_kernel snapshots one s_fork at one fork_root,
+    // guaranteeing 100% exact GDN/QSA/PLE state on both Branch A and Branch B.
+    int b_pick = -1;
+    int32_t b_t2 = -1;
+    float b_p2 = 0.0f;
+    float best_gain = 0.0f;
+    const int b_scan_max = std::min({L_full, avail - 1, cap - 3, 2});
+    float reach = 1.0f;
+    for (int b = 0; b <= b_scan_max; ++b) {
+        const float p1 = dprob ? std::clamp(dprob[b], 0.0f, 1.0f) : 1.0f;
+        const int32_t t2 = ((volatile int32_t*) h_out_)[32 + b];
+        const float p2 = ((volatile float*) h_out_)[48 + b];
+        const bool frontier_ok = (b < L_full) || (p1 >= 0.20f && (p1 + p2) >= 0.46f);
+        if (frontier_ok && p1 < eff_th && p2 >= eff_alt && (p1 + p2) >= 0.44f &&
+            t2 >= 0 && t2 != drafts[b]) {
+            const float next_bonus = (allow_b1 && b + 1 < avail && dprob && dprob[b + 1] >= 0.52f)
+                                         ? (0.75f * dprob[b + 1])
+                                         : 0.0f;
+            const float gain = reach * p2 * (1.0f + next_bonus);
+            if (gain > best_gain) {
+                best_gain = gain;
+                b_pick = b;
+                b_t2 = t2;
+                b_p2 = p2;
+            }
+        }
+        reach *= p1;
+        if (reach < 0.25f) break;
+    }
+
+    if (b_pick >= 0 && best_gain >= env_min_gain) {
+        int min_la = b_pick + 1;
+        if (allow_b1 && (b_pick + 1) < avail && (b_pick + 4) <= cap && dprob && dprob[b_pick + 1] >= 0.52f) {
+            min_la = b_pick + 2;
+        }
+        const int L_A = std::clamp(std::max(L_full, min_la), b_pick + 1, cap - 2);
+        for (int j = 0; j < L_A; ++j) {
+            const int slot = 1 + j;
+            td_tree.tokens[slot] = drafts[j];
+            td_tree.pos_offsets[slot] = j + 1;
+            td_tree.parent_slot[slot] = j;
+            td_tree.attn_mask[slot] = td_tree.attn_mask[j] | (1u << slot);
+            td_tree.probs[slot] = dprob ? dprob[j] : 1.0f;
+        }
+        const int b0 = 1 + L_A;
+        td_tree.branch_start = b0;
+        td_tree.branch_root_slot = b_pick;
+        td_tree.tokens[b0] = b_t2;
+        td_tree.pos_offsets[b0] = b_pick + 1;
+        td_tree.parent_slot[b0] = b_pick;
+        td_tree.attn_mask[b0] = td_tree.attn_mask[b_pick] | (1u << b0);
+        td_tree.probs[b0] = b_p2;
+        td_tree.alt_prob = b_p2;
+        int total = b0 + 1;
+        // Graft single continuation b1 behind b0 only when L_A >= b_pick + 2 (disjoint src/dst slots in compaction).
+        if (allow_b1 && total < cap && L_A >= (b_pick + 2) && (b_pick + 1) < avail && dprob && dprob[b_pick + 1] >= 0.52f) {
+            const int b1 = total++;
+            td_tree.tokens[b1] = drafts[b_pick + 1];
+            td_tree.pos_offsets[b1] = b_pick + 2;
+            td_tree.parent_slot[b1] = b0;
+            td_tree.attn_mask[b1] = td_tree.attn_mask[b0] | (1u << b1);
+            td_tree.probs[b1] = dprob[b_pick + 1];
+        }
+        td_tree.total_tokens = total;
+        return true;
+    }
+
+    fill_linear(L_full);
+    return true;
+}
+
 bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, int32_t anchor, std::string& err) {
     if (!bound_) { err = "dflash2: not bound"; return false; }
     if (!context_wait(err)) return false;
@@ -1351,7 +1512,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     h_meta_[17] = (int32_t) s;
     h_meta_[24] = anchor;
     for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
-    for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
+    for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; ((volatile int32_t*) h_out_)[32 + i] = -1; }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!wide) log_stage(pos0, n_new);
     if (timing_) cudaEventRecord(ev_a_, cs_);
