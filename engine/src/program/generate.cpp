@@ -15216,6 +15216,8 @@ int main(int argc, char** argv) {
         std::mutex part_mu;
         std::map<int64_t, std::vector<ConvCheckpoint>> part_at;   // position -> one part per stage
         std::vector<int64_t> part_next(stages.size() + 1, INT64_MAX);
+        int64_t inpass_turn_at = -1, inpass_root_at = -1, inpass_message_at = -1, inpass_pin_at = -1;
+        bool inpass_trace = false;
         // a checkpoint of the state after `cur[0, L)`; false only when the copy itself failed.  `parts`: the stages'
         // states saved at L (a split's mid-prompt checkpoint); without, they are read now (everything is at L)
         // #613: why the last checkpoint_at failed - a failed device sync is the GPU itself (a hang Windows then resets),
@@ -15504,12 +15506,84 @@ int main(int argc, char** argv) {
             }
             return true;
         };
+        auto save_inpass_last = [&](strata::prefill::PassCheckpoint&& cp, std::string& e) -> bool {
+            if (o.prompt_cache <= 0 || cp.pos < 1) return true;
+            const bool as_tail = cp.pos == inpass_message_at && cp.pos != inpass_turn_at &&
+                                 cp.pos != inpass_root_at && cp.pos != inpass_pin_at;
+            bool saved = false;
+            if (multi_gpu) {
+                std::vector<ConvCheckpoint> parts;
+                {
+                    std::lock_guard<std::mutex> lk(part_mu);
+                    auto& v = part_at[cp.pos];
+                    v.resize(stages.size() + 1);
+                    ConvCheckpoint& last = v[stages.size()];
+                    last.ids.assign(cur.begin(), cur.begin() + cp.pos);
+                    last.gdn = std::move(cp.gdn);
+                    last.ple = std::move(cp.ple);
+                    last.tails = std::move(cp.tails);
+                    last.dead = std::move(cp.dead);
+                    last.block_pos = std::move(cp.block_pos);
+                    bool complete = v.size() == stages.size() + 1;
+                    for (const ConvCheckpoint& k : v) complete = complete && !k.ids.empty();
+                    if (complete) {
+                        parts = std::move(v);
+                        part_at.erase(cp.pos);
+                    }
+                }
+                saved = parts.empty() || checkpoint_at(cp.pos, &parts, as_tail);
+            } else {
+                std::vector<ConvCheckpoint> single(1);
+                single[0].gdn = std::move(cp.gdn);
+                single[0].ple = std::move(cp.ple);
+                single[0].tails = std::move(cp.tails);
+                single[0].dead = std::move(cp.dead);
+                single[0].block_pos = std::move(cp.block_pos);
+                saved = checkpoint_at(cp.pos, &single, as_tail);
+            }
+            if (!saved) {
+                if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {
+                    e = "saving a conversation checkpoint failed" + ckpt_why;
+                    return false;
+                }
+                std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: its state could not be copied out; "
+                                     "the request goes on without it\n", (long long) cp.pos);
+                return true;
+            }
+            if (cp.pos == inpass_pin_at) {
+                for (ConvCheckpoint& c : checks) c.pinned = (int64_t) c.ids.size() == inpass_pin_at;
+            }
+            if (inpass_trace && cp.pos == inpass_message_at)
+                std::fprintf(stderr, "strata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
+                             (long long) inpass_message_at, (long long) (inpass_turn_at - inpass_message_at));
+            return true;
+        };
+        if (!multi_gpu) sp.on_checkpoint = save_inpass_last;
         if (multi_gpu) {   // the batched prompt is reported by its last stage (the drafter's rows are there)
             stages.back()->sp.on_chunk = std::move(sp.on_chunk);
             sp.on_chunk = nullptr;
             for (size_t i = 0; i <= stages.size(); ++i) {
                 strata::prefill::Prefill& stage_sp = i == 0 ? sp : stages[i - 1]->sp;
                 strata::core::SessionState& stage_ss = i == 0 ? ss : stages[i - 1]->ss;
+                if (i < stages.size()) {
+                    stage_sp.on_checkpoint = [&, i](strata::prefill::PassCheckpoint&& cp, std::string&) -> bool {
+                        if (o.prompt_cache <= 0 || cp.pos < 1) return true;
+                        ConvCheckpoint part;
+                        part.ids.assign(cur.begin(), cur.begin() + cp.pos);
+                        part.gdn = std::move(cp.gdn);
+                        part.ple = std::move(cp.ple);
+                        part.tails = std::move(cp.tails);
+                        part.dead = std::move(cp.dead);
+                        part.block_pos = std::move(cp.block_pos);
+                        std::lock_guard<std::mutex> lk(part_mu);
+                        auto& v = part_at[cp.pos];
+                        v.resize(stages.size() + 1);
+                        v[i] = std::move(part);
+                        return true;
+                    };
+                } else {
+                    stage_sp.on_checkpoint = save_inpass_last;
+                }
                 stage_sp.on_stage_chunk = [&, i](int64_t done, std::string& e) -> bool {
                     if (o.prompt_cache <= 0 || o.prompt_cache_every <= 0 || done < part_next[i]) return true;
                     part_next[i] = strata::core::next_periodic_checkpoint(pp_check_anchor, done, o.prompt_cache_every);
@@ -22348,8 +22422,45 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: pin=%lld: the cache has no checkpoint there to pin (it resumed from "
                                  "%lld)\n", (long long) req_pin, (long long) read_from);
             }
-            std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
-            if (pin_at >= 0) {
+            static const bool inpass_ckpt_on = [] {
+                const char* e = std::getenv("STRATA_INPASS_CKPT");
+                return e == nullptr || e[0] == '\0' || e[0] != '0';
+            }();
+            const int64_t main_from = reread_to > read_from ? reread_to : read_from;
+            const bool use_inpass = inpass_ckpt_on && !windows_ok(main_from, n - 1) &&
+                                    (reread_to <= read_from || !windows_ok(read_from, reread_to));
+            struct InpassCkptScope {
+                strata::prefill::Prefill& sp;
+                decltype(stages)& stages;
+                int64_t& turn_ref;
+                int64_t& root_ref;
+                int64_t& msg_ref;
+                int64_t& pin_ref;
+                bool& trace_ref;
+                ~InpassCkptScope() {
+                    sp.clear_checkpoints();
+                    for (auto& st : stages) st->sp.clear_checkpoints();
+                    turn_ref = root_ref = msg_ref = pin_ref = -1;
+                    trace_ref = false;
+                }
+            } inpass_scope{sp, stages, inpass_turn_at, inpass_root_at, inpass_message_at, inpass_pin_at, inpass_trace};
+            std::vector<int64_t> cuts;
+            if (use_inpass) {
+                cuts = {reread_to, n - 1};
+                std::vector<int64_t> inpass_ckpts;
+                for (int64_t p_cp : {root_at, message_at, turn_at, pin_at})
+                    if (p_cp > read_from && p_cp <= n - 1) inpass_ckpts.push_back(p_cp);
+                sp.set_checkpoints(std::move(inpass_ckpts));
+                inpass_turn_at = turn_at;
+                inpass_root_at = root_at;
+                inpass_message_at = message_at;
+                inpass_pin_at = pin_at;
+                inpass_trace = trace;
+            } else {
+                sp.clear_checkpoints();
+                cuts = {reread_to, root_at, message_at, turn_at, n - 1};
+            }
+            if (pin_at >= 0 && !use_inpass) {
                 cuts.push_back(pin_at);
                 std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
             }
@@ -22436,7 +22547,7 @@ int main(int argc, char** argv) {
                     break;
                 }
                 at = to;
-                if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
+                if (!use_inpass && (to == turn_at || to == root_at || to == message_at || to == pin_at) &&
                     !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
                     if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
                         std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
@@ -22445,9 +22556,9 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: its state could not be copied out (see "
                                          "above); the request goes on without it\n", (long long) to);
                 }
-                if (to == pin_at && !pin_checkpoint(pin_at))
+                if (!use_inpass && to == pin_at && !pin_checkpoint(pin_at))
                     std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
-                if (trace && to == message_at)
+                if (!use_inpass && trace && to == message_at)
                     std::fprintf(stderr, "strata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                                  (long long) message_at, (long long) (turn_at - message_at));
             }
@@ -22455,6 +22566,8 @@ int main(int argc, char** argv) {
                 std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                 return 1;
             }
+            if (!cancelled && use_inpass && pin_at > read_from && !pin_checkpoint(pin_at))
+                std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
             if (mtp_room_open && room_close("prompt done") != 0) return 1;
             if (head_restore() != 0) return 1;
             tr("prompt done (slots refilled)");
@@ -23464,27 +23577,44 @@ int main(int argc, char** argv) {
                 return true;
             };
             // the next round's drafts from the committed rows' taps (DFlash2), as the CLI loop does
+            strata::spec::Df2AccTracker df2_ctrl;
+            auto df2_ple_prefetch = [&](int32_t anchor_tok) {
+                if (!ss.ple.ready() || ss.ple.table == nullptr) return;
+                int n_pf = 0;
+                const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
+                const int df2_m = strata::spec::df2_marginal_env();
+                const int df2_a = strata::spec::df2_adaptive_mode();
+                if (df2_m > 0) {
+                    double df2_costs[strata::spec::DraftPolicy::kMaxT + 1] = {};
+                    const int clim = std::min(cap, strata::spec::DraftPolicy::kMaxT);
+                    for (int u = 1; u <= clim; ++u) df2_costs[u] = policy.cost_ms(u);
+                    n_pf = strata::spec::choose_df2_marginal_window(
+                               cap, dprob.data(), o.draft_conf, df2_costs,
+                               strata::spec::df2_marginal_base_ms(), strata::spec::df2_marginal_slope_ms(),
+                               strata::spec::df2_marginal_floor()) - 1;
+                } else if (df2_a > 0 && (o.draft_conf > 0.0 || df2_a == 4)) {
+                    n_pf = strata::spec::choose_df2_adaptive_window(cap, o.draft_conf, df2_ctrl.ema_acc, dprob.data(), df2_a, p) - 1;
+                } else {
+                    for (int t = 1; t < cap && (req_spec_min_p <= 0.0 || dprob[(size_t) t - 1] >= (float) req_spec_min_p); ++t) ++n_pf;
+                }
+                int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+                auto pf = [&](int32_t tok) {
+                    uint32_t rows16[strata::kernels::PLE_N_HEADS];
+                    strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
+                    prev[0] = prev[1];
+                    prev[1] = tok;
+                    ss.ple.table->prefetch_rows(rows16);
+                };
+                pf(anchor_tok);
+                for (int i = 0; i < n_pf; ++i) pf(drafts[(size_t) i]);
+            };
             auto draft_df2 = [&](int a_) -> bool {
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 const float* tp = df2_win_taps(a_ + 1, err);
                 if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
-                if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
-                    int n_pf = 0;
-                    const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
-                    for (int t = 1; t < cap && (req_spec_min_p <= 0.0 || dprob[(size_t) t - 1] >= (float) req_spec_min_p); ++t) ++n_pf;
-                    int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-                    auto pf = [&](int32_t tok) {
-                        uint32_t rows16[strata::kernels::PLE_N_HEADS];
-                        strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
-                        prev[0] = prev[1];
-                        prev[1] = tok;
-                        ss.ple.table->prefetch_rows(rows16);
-                    };
-                    pf(outv[(size_t) a_]);
-                    for (int i = 0; i < n_pf; ++i) pf(drafts[(size_t) i]);
-                }
+                df2_ple_prefetch(outv[(size_t) a_]);
                 return true;
             };
 #else
@@ -23542,6 +23672,21 @@ int main(int argc, char** argv) {
                         wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = req_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
                         wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+#if defined(STRATA_HAVE_DFLASH2)
+                        const int df2_m = req_df2 && !first_window ? strata::spec::df2_marginal_env() : 0;
+                        const int df2_a = req_df2 && !first_window ? strata::spec::df2_adaptive_mode() : 0;
+                        if (df2_m > 0) {
+                            double df2_costs[strata::spec::DraftPolicy::kMaxT + 1] = {};
+                            const int clim = std::min(S_mtp, strata::spec::DraftPolicy::kMaxT);
+                            for (int u = 1; u <= clim; ++u) df2_costs[u] = policy.cost_ms(u);
+                            T = strata::spec::choose_df2_marginal_window(
+                                S_mtp, dprob.data(), o.draft_conf, df2_costs,
+                                strata::spec::df2_marginal_base_ms(), strata::spec::df2_marginal_slope_ms(),
+                                strata::spec::df2_marginal_floor());
+                        } else if (df2_a > 0 && (o.draft_conf > 0.0 || df2_a == 4)) {
+                            T = strata::spec::choose_df2_adaptive_window(S_mtp, o.draft_conf, df2_ctrl.ema_acc, dprob.data(), df2_a, p);
+                        } else
+#endif
                         T = strata::spec::choose_window(wr);
                     }
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
@@ -23891,6 +24036,47 @@ int main(int argc, char** argv) {
                     ++t2_rej[a];
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
                 }
+                struct Df2EarlyGuard {
+                    strata::core::Dflash2Drafter* ptr = nullptr;
+                    bool active = false;
+                    ~Df2EarlyGuard() {
+                        if (active && ptr != nullptr) {
+                            int32_t dd[strata::core::Dflash2Drafter::kDrafts];
+                            float pp[strata::core::Dflash2Drafter::kDrafts];
+                            std::string derr;
+                            (void) ptr->draft_finish(dd, pp, derr);
+                        }
+                    }
+                } df2_early;
+                bool df2_noted = false;
+#if defined(STRATA_HAVE_DFLASH2)
+                static const bool df2_early_on = [] {
+                    const char* e = std::getenv("STRATA_DF2_EARLY_LAUNCH");
+                    return e != nullptr && e[0] != '\0' && e[0] != '0';
+                }();
+                if (df2_early_on && draft_on && req_df2 && !merged && !hold_on && ver.nonfinite_row() < 0 &&
+                    (o.suffix_draft <= 0 || df2_skip_min <= 0)) {
+                    bool early_eos = false;
+                    int64_t rem = cap_now() - produced_n;
+                    for (int i = 0; i <= a && rem > 0 && !early_eos; ++i) {
+                        --rem;
+                        early_eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
+                    }
+                    if (!early_eos && (produced_n + (int64_t) (a + 1) < cap_now())) {
+                        if (use_df2) {
+                            df2.note_rows(window.data(), a + 1, p);
+                            df2_noted = true;
+                        }
+                        const float* tp = df2_win_taps(a + 1, err);
+                        if (tp == nullptr || !df2.draft_launch(tp, a + 1, p, outv[(size_t) a], err)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        df2_early.ptr = &df2;
+                        df2_early.active = true;
+                    }
+                }
+#endif
                 const Clock::time_point tw1 = Clock::now();
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
@@ -23923,7 +24109,8 @@ int main(int argc, char** argv) {
                 // the window's first a + 1 tokens are in the session now (the last output is not: it is next x)
                 for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
 #if defined(STRATA_HAVE_DFLASH2)
-                if (use_df2) df2.note_rows(window.data(), a + 1, p);
+                if (use_df2 && !df2_noted) df2.note_rows(window.data(), a + 1, p);
+                if (!merged && !first_window && !from_sfx && req_df2 && T > 1) df2_ctrl.observe(a, T - 1);
                 // --draft auto: the drafter this request does not use keeps up with the commit (its context / its K/V), so a later request can use it
                 if (use_df2 && o.draft_auto && !merged && !draft_keep_off) {
                     const Clock::time_point tk0 = Clock::now();
@@ -23975,9 +24162,33 @@ int main(int argc, char** argv) {
                 }
 #endif
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
-                const bool drafted = !draft_on || eos || produced_n >= cap_now() ||
-                                     (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
-                                                                               nullptr, gated_proposal ? &generation : nullptr));
+                bool drafted = true;
+                if (!draft_on || eos || produced_n >= cap_now()) {
+                    drafted = true;
+                } else if (req_df2) {
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (df2_early.active) {
+                        df2_early.active = false;
+                        int32_t dd[strata::core::Dflash2Drafter::kDrafts];
+                        float pp[strata::core::Dflash2Drafter::kDrafts];
+                        drafted = df2.draft_finish(dd, pp, err);
+                        if (drafted) {
+                            for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) {
+                                drafts[i] = dd[i];
+                                dprob[i] = pp[i];
+                            }
+                            df2_ple_prefetch(outv[(size_t) a]);
+                        }
+                    } else {
+                        drafted = (!merged && defer_df2(a)) || draft_df2(a);
+                    }
+#else
+                    drafted = false;
+#endif
+                } else {
+                    drafted = mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
+                                             nullptr, gated_proposal ? &generation : nullptr);
+                }
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };

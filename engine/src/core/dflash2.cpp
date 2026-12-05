@@ -20,6 +20,9 @@
 #include <atomic>
 #include <initializer_list>
 #include <stdexcept>
+#include <vector>
+
+#include "strata/artifact/dequant.hpp"
 
 namespace strata::core {
 namespace {
@@ -33,7 +36,101 @@ bool mapped(size_t bytes, void** h, void** d) {
     return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
 }
 
+constexpr int GGML_Q4_0 = 2;
+constexpr int GGML_Q5_0 = 6;
 constexpr int GGML_Q8_0 = 8;
+
+inline uint16_t fp32_to_fp16_cpu(float f) {
+    uint32_t x = 0;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const uint32_t absx = x & 0x7FFFFFFFu;
+    if (absx >= 0x47800000u) return (uint16_t) (sign | (absx > 0x7F800000u ? 0x7E00u : 0x7C00u));
+    if (absx < 0x38800000u) {
+        const uint32_t shift = 113u - (absx >> 23);
+        if (shift >= 24u) return (uint16_t) sign;
+        uint32_t mant = (absx & 0x007FFFFFu) | 0x00800000u;
+        const uint32_t half_lsb = 1u << (shift + 12);
+        mant += half_lsb - 1u + ((mant >> (shift + 13)) & 1u);
+        return (uint16_t) (sign | (mant >> (shift + 13)));
+    }
+    const uint32_t mant = absx + 0xC8000FFFu + ((absx >> 13) & 1u);
+    return (uint16_t) (sign | (mant >> 13));
+}
+
+bool dequant_head_row_cpu(int type, const uint8_t* src, float* dst, int64_t n_embd) {
+    switch (type) {
+        case 0: strata::dequantize_f32(src, dst, (int) n_embd); return true;
+        case 1: strata::dequantize_f16(src, dst, (int) n_embd); return true;
+        case 2: for (int64_t i = 0; i < n_embd; i += 32) strata::dequantize_q4_0(src + (i / 32) * 18, dst + i); return true;
+        case 6: for (int64_t i = 0; i < n_embd; i += 32) strata::dequantize_q5_0(src + (i / 32) * 22, dst + i); return true;
+        case 8: for (int64_t i = 0; i < n_embd; i += 32) strata::dequantize_q8_0(src + (i / 32) * 34, dst + i); return true;
+        case 11: if (n_embd % 256 != 0) return false; for (int64_t i = 0; i < n_embd; i += 256) strata::dequantize_q3_K(src + (i / 256) * 110, dst + i); return true;
+        case 12: if (n_embd % 256 != 0) return false; for (int64_t i = 0; i < n_embd; i += 256) strata::dequantize_q4_K(src + (i / 256) * 144, dst + i); return true;
+        case 13: if (n_embd % 256 != 0) return false; for (int64_t i = 0; i < n_embd; i += 256) strata::dequantize_q5_K(src + (i / 256) * 176, dst + i); return true;
+        case 14: if (n_embd % 256 != 0) return false; for (int64_t i = 0; i < n_embd; i += 256) strata::dequantize_q6_K(src + (i / 256) * 210, dst + i); return true;
+        case 20: for (int64_t i = 0; i < n_embd; i += 32) strata::dequantize_iq4_nl(src + (i / 32) * 18, dst + i); return true;
+        case 23: if (n_embd % 256 != 0) return false; for (int64_t i = 0; i < n_embd; i += 256) strata::dequantize_iq4_xs(src + (i / 256) * 136, dst + i); return true;
+        case 30: strata::dequantize_bf16(src, dst, (int) n_embd); return true;
+        case 42: if (n_embd % 64 != 0) return false; for (int64_t i = 0; i < n_embd; i += 64) strata::dequantize_q2_0(src + (i / 64) * 18, dst + i); return true;
+        default: return false;
+    }
+}
+
+void quantize_row_q4_0_cpu(const float* x, uint8_t* dst, int64_t k) {
+    const int64_t nb = k / 32;
+    for (int64_t b = 0; b < nb; ++b) {
+        const float* xb = x + b * 32;
+        float amax = 0.0f, vmax = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            const float v = xb[j];
+            const float av = v < 0.0f ? -v : v;
+            if (av > amax) { amax = av; vmax = v; }
+        }
+        const float d = vmax / -8.0f;
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        const uint16_t dh = fp32_to_fp16_cpu(d);
+        uint8_t* out = dst + b * 18;
+        out[0] = (uint8_t) (dh & 0xFFu);
+        out[1] = (uint8_t) (dh >> 8);
+        for (int j = 0; j < 16; ++j) {
+            const int x0 = std::min(15, std::max(0, (int) (xb[j] * id + 8.5f)));
+            const int x1 = std::min(15, std::max(0, (int) (xb[j + 16] * id + 8.5f)));
+            out[2 + j] = (uint8_t) (x0 | (x1 << 4));
+        }
+    }
+}
+
+void quantize_row_q5_0_cpu(const float* x, uint8_t* dst, int64_t k) {
+    const int64_t nb = k / 32;
+    for (int64_t b = 0; b < nb; ++b) {
+        const float* xb = x + b * 32;
+        float amax = 0.0f, vmax = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            const float v = xb[j];
+            const float av = v < 0.0f ? -v : v;
+            if (av > amax) { amax = av; vmax = v; }
+        }
+        const float d = vmax / -16.0f;
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        const uint16_t dh = fp32_to_fp16_cpu(d);
+        uint8_t* out = dst + b * 22;
+        out[0] = (uint8_t) (dh & 0xFFu);
+        out[1] = (uint8_t) (dh >> 8);
+        uint32_t qh = 0;
+        for (int j = 0; j < 16; ++j) {
+            const int x0 = std::min(31, std::max(0, (int) (xb[j] * id + 16.5f)));
+            const int x1 = std::min(31, std::max(0, (int) (xb[j + 16] * id + 16.5f)));
+            out[6 + j] = (uint8_t) ((x0 & 0x0F) | ((x1 & 0x0F) << 4));
+            if (x0 & 0x10) qh |= (1u << j);
+            if (x1 & 0x10) qh |= (1u << (j + 16));
+        }
+        out[2] = (uint8_t) (qh & 0xFFu);
+        out[3] = (uint8_t) ((qh >> 8) & 0xFFu);
+        out[4] = (uint8_t) ((qh >> 16) & 0xFFu);
+        out[5] = (uint8_t) ((qh >> 24) & 0xFFu);
+    }
+}
 
 }  // namespace
 
@@ -400,10 +497,20 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
             std::fclose(vf);
         }
     }
+    static const int head_quant_type = [] {
+        const char* e = std::getenv("STRATA_DF2_HEAD_QUANT");
+        if (e == nullptr || e[0] == '\0' || e[0] == '0') return -1;
+        if (std::strcmp(e, "q4_0") == 0 || std::strcmp(e, "Q4_0") == 0) return GGML_Q4_0;
+        if (std::strcmp(e, "q5_0") == 0 || std::strcmp(e, "Q5_0") == 0) return GGML_Q5_0;
+        return -1;
+    }();
     const void* hw = head->weights();
     const int64_t row_bytes = (int64_t) head->row_bytes();
     int64_t head_rows = row_bytes > 0 ? (int64_t) (head->weight_bytes() / (uint64_t) row_bytes) : 0;
-    if (!vocab.empty() && shared_.rows != nullptr && !std::getenv("STRATA_DF2_SHARE_HEAD_OFF") && shared_.type == head->type() &&
+    const bool want_head_quant = head_quant_type >= 0 && head->type() != head_quant_type && !vocab.empty() && N_ % 32 == 0;
+    int bind_head_type = head->type();
+    int64_t bind_row_bytes = row_bytes;
+    if (!vocab.empty() && !want_head_quant && shared_.rows != nullptr && !std::getenv("STRATA_DF2_SHARE_HEAD_OFF") && shared_.type == head->type() &&
         shared_.n == (int64_t) vocab.size() && shared_.vocab_host != nullptr && *shared_.vocab_host == vocab && shared_.vocab_dev != nullptr) {
         // DF-05: the MTP drafter gathered these very rows (same vocabulary ids in the same order, the main head's own layout and type): use them
         dhead_ = const_cast<uint8_t*>(shared_.rows);
@@ -467,9 +574,44 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
     }
-    if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
-    std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
-                 (double) (n_dvocab_ * row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
+    if (want_head_quant && dhead_ != nullptr && !dhead_shared_) {
+        const int64_t quant_row_bytes = head_quant_type == GGML_Q4_0 ? (int64_t) (N_ / 32) * 18 : (int64_t) (N_ / 32) * 22;
+        std::vector<uint8_t> src((size_t) head_rows * (size_t) row_bytes);
+        std::vector<uint8_t> dst((size_t) head_rows * (size_t) quant_row_bytes);
+        if (cudaMemcpy(src.data(), dhead_, src.size(), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = "dflash2: reading the draft head for quantization";
+            return false;
+        }
+        std::vector<float> row_f((size_t) N_);
+        for (int64_t r = 0; r < head_rows; ++r) {
+            if (!dequant_head_row_cpu(head->type(), src.data() + (size_t) r * (size_t) row_bytes, row_f.data(), N_)) {
+                err = "dflash2: STRATA_DF2_HEAD_QUANT cannot read the head's format";
+                return false;
+            }
+            if (head_quant_type == GGML_Q4_0) quantize_row_q4_0_cpu(row_f.data(), dst.data() + (size_t) r * (size_t) quant_row_bytes, N_);
+            else quantize_row_q5_0_cpu(row_f.data(), dst.data() + (size_t) r * (size_t) quant_row_bytes, N_);
+        }
+        cudaFree(dhead_);
+        dhead_ = nullptr;
+        vram_ -= (uint64_t) src.size();
+        if (cudaMalloc((void**) &dhead_, dst.size()) != cudaSuccess) {
+            err = "dflash2: the quantized draft head rows do not fit";
+            return false;
+        }
+        if (cudaMemcpy(dhead_, dst.data(), dst.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "dflash2: uploading the quantized draft head";
+            return false;
+        }
+        vram_ += (uint64_t) dst.size();
+        hw = dhead_;
+        bind_head_type = head_quant_type;
+        bind_row_bytes = quant_row_bytes;
+    }
+    if (!bind_raw(embed, hw, bind_head_type, head_rows, vocab, err)) return false;
+    std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
+                 (double) (n_dvocab_ * bind_row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "",
+                 bind_head_type != head->type() ? (bind_head_type == GGML_Q4_0 ? ", quantized Q4_0" : ", quantized Q5_0") : "",
+                 (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
     // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py reads this text from the program to know it can use that pack)
     if (find("candidate_selector.predecessor_codebook").dtype == "q4_0")
         std::fprintf(stderr, "strata dflash2: selector codebooks: Q4_0 rows (about 174 MiB less than bf16)\n");

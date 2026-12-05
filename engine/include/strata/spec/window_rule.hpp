@@ -70,6 +70,165 @@ inline int choose_window(const WindowRuleIn& in) {
     return T;
 }
 
-// (An opt-in calibrated DFlash2 window gate, STRATA_DF2_GATE / STRATA_DF2_ROW_MS, was removed in 0.2.13: it measured 2.7-4.9% slower.)
+/// Opt-in adaptive DFlash2 window selection (STRATA_DF2_ADAPTIVE=0..4; 0 = off).
+/// Mode 4: UMA expected-tok/ms selector calibrated for Strix Halo (gfx1151) without long-context over-throttling.
+inline int df2_adaptive_mode() {
+    static const int mode = [] {
+        const char* e = std::getenv("STRATA_DF2_ADAPTIVE");
+        return e != nullptr && e[0] != '\0' ? std::atoi(e) : 0;
+    }();
+    return mode;
+}
+
+inline int choose_df2_uma_window(int cap, double ema_acc, const float* dprob, int64_t kv_pos = 0) {
+    if (cap <= 1) return std::max(1, cap);
+    if (dprob == nullptr) return cap;
+    const double pos_k = std::min(32.0, std::max(0.0, (double) kv_pos / 1024.0));
+    const double low_p = std::clamp((0.46 - ema_acc) / 0.16, 0.0, 1.0);
+    // Calibrated to v0.1.74 Strix Halo gfx1151 measured window latency (c1 ~ 33 ms, dC ~ 3.3-3.8 ms/row)
+    // without the legacy kv_pos > 2048 evict over-throttling penalty that choked long-context decode.
+    const double c_base = 33.0 + 0.12 * pos_k;
+    const double d_cost = 3.55 - 1.50 * std::clamp(ema_acc, 0.25, 0.90) + 0.015 * pos_k + 3.20 * low_p;
+    const double rel = std::clamp(0.68 + 0.36 * ema_acc, 0.78, 1.02) * (1.0 - 0.14 * low_p);
+    const double min_q = 0.20 + 0.14 * low_p;
+    const double min_prod = 0.10 + 0.16 * low_p;
+
+    int best_t = 1;
+    double best_e = 1.0;
+    double best_c = c_base;
+    double prod = 1.0;
+
+    for (int j = 0; j < cap - 1; ++j) {
+        const float p_raw = std::clamp(dprob[j], 0.0f, 1.0f);
+        const double q = std::clamp((double) p_raw * rel, 0.0, 0.99);
+        if (j == 0 && p_raw < 0.20f) break;
+        if (j > 0 && q < min_q) break;
+        prod *= q;
+        if (j > 0 && prod < min_prod) break;
+        if ((prod / d_cost) >= (best_e / best_c) || (j == 0 && p_raw >= 0.20f)) {
+            best_e += prod;
+            best_c += d_cost;
+            best_t = j + 2;
+        } else {
+            break;
+        }
+    }
+    return best_t;
+}
+
+inline int choose_df2_adaptive_window(int cap, double base_conf, double ema_acc, const float* dprob, int mode, int64_t kv_pos = 0) {
+    if (mode == 4) return choose_df2_uma_window(cap, ema_acc, dprob, kv_pos);
+    if (dprob == nullptr || cap <= 1 || base_conf <= 0.0) return cap;
+    double eff_conf = base_conf;
+    if (mode == 1 || mode == 3) {
+        if (ema_acc >= 0.85) eff_conf = std::max(0.25, base_conf - 0.10);
+        else if (ema_acc < 0.70) eff_conf = std::min(0.65, base_conf + 0.08);
+    }
+    const float marginal_floor = (mode == 2 || mode == 3) ? 0.30f : 0.0f;
+    int T = 1;
+    double chain = 1.0;
+    while (T < cap) {
+        const float p = dprob[T - 1];
+        if (marginal_floor > 0.0f && p < marginal_floor) break;
+        chain *= (double) p;
+        if (chain < eff_conf) {
+            if ((mode == 2 || mode == 3) && T == 1 && p >= 0.35f) {
+                T = 2;
+                continue;
+            }
+            break;
+        }
+        ++T;
+    }
+    return T;
+}
+
+/// Opt-in marginal expected-tok/ms DFlash2 window selection (STRATA_DF2_MARGINAL=1; default 0 = off).
+inline int df2_marginal_env() {
+    static const int mode = [] {
+        const char* e = std::getenv("STRATA_DF2_MARGINAL");
+        if (e == nullptr || e[0] == '\0') return 0;
+        return e[0] != '0' ? 1 : 0;
+    }();
+    return mode;
+}
+
+inline float df2_marginal_floor() {
+    static const float v = [] {
+        const char* e = std::getenv("STRATA_DF2_MARGINAL_FLOOR");
+        return e != nullptr && e[0] != '\0' ? std::clamp((float) std::atof(e), 0.0f, 1.0f) : 0.0f;
+    }();
+    return v;
+}
+
+inline double df2_marginal_base_ms() {
+    static const double v = [] {
+        const char* e = std::getenv("STRATA_DF2_MARGINAL_BASE_MS");
+        return e != nullptr && e[0] != '\0' ? std::max(1.0, std::atof(e)) : 33.0;
+    }();
+    return v;
+}
+
+inline double df2_marginal_slope_ms() {
+    static const double v = [] {
+        const char* e = std::getenv("STRATA_DF2_MARGINAL_SLOPE_MS");
+        return e != nullptr && e[0] != '\0' ? std::max(0.1, std::atof(e)) : 3.5;
+    }();
+    return v;
+}
+
+inline int choose_df2_marginal_window(int cap, const float* dprob, double base_conf = 0.0,
+                                      const double* cost_tbl = nullptr,
+                                      double base_ms = 33.0, double slope_ms = 3.5,
+                                      float floor_p = 0.0f) {
+    if (cap <= 1) return std::max(1, cap);
+    if (dprob == nullptr) return cap;
+    const bool use_tbl = cost_tbl != nullptr && cost_tbl[1] > 5.0;
+    const double c1 = use_tbl ? cost_tbl[1] : (base_ms > 0.0 ? base_ms : 33.0);
+    const double slope = slope_ms > 0.0 ? slope_ms : 3.5;
+    const double min_dc = std::max(0.50, 0.04 * c1);
+    const double max_dc = std::max(min_dc, 0.20 * c1);
+
+    int T = 1;
+    double best_e = 1.0;
+    double best_c = c1;
+    double prod = 1.0;
+
+    for (int t = 2; t <= cap; ++t) {
+        const float p = std::clamp(dprob[t - 2], 0.0f, 1.0f);
+        const bool anti_t1 = (t == 2 && p >= 0.22f);
+        if (floor_p > 0.0f && p < floor_p && !anti_t1) break;
+        prod *= (double) p;
+        const double dE = prod;
+        double dC = slope;
+        if (use_tbl && cost_tbl[t] > 0.0 && cost_tbl[t - 1] > 0.0) {
+            dC = std::clamp(cost_tbl[t] - cost_tbl[t - 1], min_dc, max_dc);
+        }
+        const double cur_tps = best_e / best_c;
+        const double marg_tps = dE / dC;
+        if (marg_tps >= cur_tps || anti_t1) {
+            best_e += dE;
+            best_c += dC;
+            T = t;
+        } else {
+            break;
+        }
+    }
+    (void) base_conf;
+    return T;
+}
+
+struct Df2AccTracker {
+    double ema_acc = 0.65;
+    int obs_count = 0;
+
+    void observe(int accepted, int drafted) {
+        if (drafted <= 0) return;
+        const double rate = std::clamp((double) accepted / (double) drafted, 0.0, 1.0);
+        const double w = (obs_count < 3) ? 0.30 : 0.12;
+        ema_acc = (1.0 - w) * ema_acc + w * rate;
+        ++obs_count;
+    }
+};
 
 }  // namespace strata::spec
