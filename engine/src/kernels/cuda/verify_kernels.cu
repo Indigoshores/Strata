@@ -2266,7 +2266,55 @@ __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile flo
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (long long) gridDim.x * blockDim.x)
         dst[i] = zero ? make_float4(0.f, 0.f, 0.f, 0.f) : const_cast<const float4*>(src)[i];
 }
+
+// STRATA_VERIFY_ECAP (PR #3545, relaxed MTP): cap the verify window's speculative tail expert set in place.
+// Token 0 keeps all k picks; the speculative tail keeps the top (cap - k) entries by routing weight; dropped
+// entries fold round-robin into kept groups with weight 0 (no extra expert traffic, zero contribution).
+__global__ void __launch_bounds__(kResidentPlanMax) ecap_redirect_kernel(int32_t* __restrict__ ids, float* __restrict__ w,
+                                                                         int n, int k, int cap) {
+    __shared__ int32_t s_keep[kResidentPlanMax];
+    __shared__ int s_nkeep;
+    __shared__ int s_verdict[kResidentPlanMax];  // >= 0: kept group index to fold into; -1/-2: kept as routed
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        const int keep = cap - k;
+        s_nkeep = 0;
+        for (int i = 0; i < n; ++i) s_verdict[i] = -1;
+        for (int i = 0; i < k; ++i) {
+            s_keep[s_nkeep++] = ids[i];
+            s_verdict[i] = -1;
+        }
+        if (keep > 0) {
+            for (int sel = 0; sel < keep; ++sel) {
+                int best = -1;
+                for (int j = k; j < n; ++j) {
+                    if (s_verdict[j] != -1) continue;
+                    if (best < 0 || w[j] > w[best]) best = j;
+                }
+                if (best < 0) break;
+                s_verdict[best] = -2;
+                s_keep[s_nkeep++] = ids[best];
+            }
+            int fold = 0;
+            for (int j = k; j < n; ++j)
+                if (s_verdict[j] == -1) s_verdict[j] = fold++ % s_nkeep;
+        }
+    }
+    __syncthreads();
+    if (tid >= n || s_nkeep <= 0) return;
+    const int v = s_verdict[tid];
+    if (v >= 0) {
+        ids[tid] = s_keep[v];
+        w[tid] = 0.0f;
+    }
+}
 }  // namespace
+
+void verify_ecap(int32_t* ids, float* w, int n, int k, int cap, void* stream) {
+    if (n <= k || cap <= k || n > kResidentPlanMax) return;
+    ecap_redirect_kernel<<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(ids, w, n, k, cap);
+    check("verify_ecap");
+}
 
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,

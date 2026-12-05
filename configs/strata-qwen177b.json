@@ -80,6 +80,8 @@
     "STRATA_EXP_MODE": "8",
     "STRATA_FAST_LOAD": "1",
     "STRATA_FILE_RELEASE": "1",
+    "STRATA_GDN_FWD2": "0",
+    "STRATA_GR_RDNA_Q8": "1",
     "STRATA_HC_Q8_INJECT": "1",
     "STRATA_HIPBLASLT_TUNING": "C:\\Users\\Butch\\Documents\\10-Models\\Strata\\tools\\hip\\gfx1151-q38-hipblaslt-100500.txt",
     "STRATA_HOST_CORE": "last",
@@ -92,6 +94,7 @@
     "STRATA_SELECT_GRID": "2",
     "STRATA_VERIFY_ASYNC_LAUNCH": "0",
     "STRATA_VERIFY_EARLY_PLE_FLAG": "2",
+    "STRATA_VERIFY_ECAP": "0",
     "STRATA_VERIFY_TIMEOUT_S": "30"
   },
   "exe": "C:\\Users\\Butch\\Documents\\10-Models\\Strata\\v0.1.73-engine\\engine\\strata-q38-v174-live.exe",
@@ -100,11 +103,12 @@
     "C:\\Users\\Butch\\Documents\\10-Models\\Strata\\v0.1.73-engine\\engine\\rocm\\bin",
     "C:\\Users\\Butch\\Documents\\10-Models\\Strata\\v0.1.73-engine\\engine"
   ],
-  "model_name": "Qwen 3.8 Flash-Next 177B UD3.1 (Strata v0.1.74 Q4 Exact K=10)",
+  "model_name": "Qwen 3.8 Flash-Next 177B UD3.1 (Strata v0.1.74 Q5 Exact K=10)",
   "open_browser": false,
   "port": 8080,
   "reasoning_effort": "medium",
   "sampling": {
+    "presence_penalty": 0,
     "temperature": 0.2,
     "top_p": 0.95
   },
