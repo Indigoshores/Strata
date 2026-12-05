@@ -21,6 +21,7 @@
 #include <atomic>
 #include <initializer_list>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include "strata/artifact/dequant.hpp"
@@ -293,6 +294,15 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     std::string index(hdr[2], ' ');
     if (std::fread(index.data(), 1, hdr[2], f) != hdr[2]) { err = "dflash2: the pack's index is cut short"; return false; }
     const long data_off = 12 + (long) hdr[2];
+    const int body_q4_mode = [] {
+        const char* e = std::getenv("STRATA_DF2_BODY_QUANT");
+        if (e == nullptr || e[0] == '\0') return 0;
+        if (std::strcmp(e, "q4_0") == 0 || std::strcmp(e, "Q4_0") == 0) return 1;            // all Q8_0 body tensors
+        if (std::strcmp(e, "q4_0_smart") == 0 || std::strcmp(e, "Q4_0_SMART") == 0) return 2; // self_attn.* + mlp.* (keep fc, conv, selector Q8_0)
+        if (std::strcmp(e, "q4_0_mlp") == 0 || std::strcmp(e, "Q4_0_MLP") == 0) return 3;     // mlp.* only
+        return 0;
+    }();
+    std::vector<std::pair<uint64_t, uint64_t>> file_spans;
     uint64_t total = 0;
     for (size_t i = 0; i < index.size();) {
         const size_t j = index.find('\n', i);
@@ -324,6 +334,7 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             Tensor t;
             t.name = a; t.dtype = b; t.rows = v1; t.cols = v2; t.off = (uint64_t) v3; t.bytes = (uint64_t) v4;
             tensors_.push_back(t);
+            file_spans.emplace_back((uint64_t) v3, (uint64_t) v4);
             total = std::max(total, t.off + t.bytes);
         }
     }
@@ -331,22 +342,84 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         err = "dflash2: the pack's shape is not the Flash-Next drafter this engine was written for";
         return false;
     }
+    std::vector<uint8_t> convert_q4(tensors_.size(), 0);
+    int n_conv_q4 = 0;
+    const uint64_t orig_total = total;
+    if (body_q4_mode > 0) {
+        uint64_t packed = 0;
+        for (size_t i = 0; i < tensors_.size(); ++i) {
+            Tensor& t = tensors_[i];
+            const uint64_t ne = (uint64_t) t.rows * (uint64_t) t.cols;
+            const bool want_q4 =
+                body_q4_mode == 1
+                || (body_q4_mode == 2 && (t.name.find(".self_attn.") != std::string::npos || t.name.find(".mlp.") != std::string::npos))
+                || (body_q4_mode == 3 && t.name.find(".mlp.") != std::string::npos);
+            if (want_q4 && t.dtype == "q8_0" && (ne % 32ULL) == 0 && t.bytes == (ne / 32ULL) * 34ULL) {
+                convert_q4[i] = 1;
+                t.bytes = (ne / 32ULL) * 18ULL;
+                ++n_conv_q4;
+            }
+            t.off = packed;
+            packed = (packed + t.bytes + 255ULL) & ~255ULL;
+        }
+        if (n_conv_q4 > 0) total = packed;
+        else {
+            for (size_t i = 0; i < tensors_.size(); ++i) {
+                tensors_[i].off = file_spans[i].first;
+                tensors_[i].bytes = file_spans[i].second;
+            }
+        }
+    }
     if (cudaMalloc((void**) &blob_, total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
     vram_ += total;
-    uint64_t max_bytes = 0;
-    for (const Tensor& t : tensors_) max_bytes = std::max(max_bytes, t.bytes);
-    std::vector<uint8_t> stage(max_bytes);
+    uint64_t max_file_bytes = 0, max_dev_bytes = 0;
+    for (size_t i = 0; i < tensors_.size(); ++i) {
+        max_file_bytes = std::max(max_file_bytes, file_spans[i].second);
+        max_dev_bytes = std::max(max_dev_bytes, tensors_[i].bytes);
+    }
+    std::vector<uint8_t> stage(max_file_bytes);
+    std::vector<uint8_t> q4_stage(n_conv_q4 > 0 ? max_dev_bytes : 1);
     uint8_t* tmp = nullptr;
-    if (cudaMalloc((void**) &tmp, max_bytes) != cudaSuccess) { err = "dflash2: upload scratch"; return false; }
+    if (cudaMalloc((void**) &tmp, max_dev_bytes) != cudaSuccess) { err = "dflash2: upload scratch"; return false; }
     struct TmpFree { uint8_t* p; ~TmpFree() { cudaFree(p); } } tmp_free{tmp};
-    for (const Tensor& t : tensors_) {
+    const Clock::time_point t_load0 = Clock::now();
+    for (size_t i = 0; i < tensors_.size(); ++i) {
+        Tensor& t = tensors_[i];
+        const uint64_t foff = file_spans[i].first, fbytes = file_spans[i].second;
 #if defined(_WIN32)
-        _fseeki64(f, data_off + (long long) t.off, SEEK_SET);
+        _fseeki64(f, data_off + (long long) foff, SEEK_SET);
 #else
-        fseeko(f, data_off + (off_t) t.off, SEEK_SET);
+        fseeko(f, data_off + (off_t) foff, SEEK_SET);
 #endif
-        if (std::fread(stage.data(), 1, t.bytes, f) != t.bytes) { err = "dflash2: the pack is shorter than its index"; return false; }
-        if (t.dtype == "q8_0") {   // GGUF blocks -> the tiled qs plane at the tensor's offset, then the d plane (same total bytes)
+        if (std::fread(stage.data(), 1, fbytes, f) != fbytes) { err = "dflash2: the pack is shorter than its index"; return false; }
+        if (convert_q4[i]) {
+            const int64_t nb = (t.rows * t.cols) / 32;
+            const int nth = nb >= 4096 ? std::min<int>(8, std::max<int>(1, (int) std::thread::hardware_concurrency())) : 1;
+            auto work = [&](int64_t b0, int64_t b1) {
+                float row32[32];
+                for (int64_t b = b0; b < b1; ++b) {
+                    strata::dequantize_q8_0(stage.data() + (size_t) b * 34u, row32);
+                    quantize_row_q4_0_cpu(row32, q4_stage.data() + (size_t) b * 18u, 32);
+                }
+            };
+            if (nth > 1) {
+                std::vector<std::thread> ths;
+                ths.reserve((size_t) nth);
+                for (int tid = 0; tid < nth; ++tid) {
+                    const int64_t b0 = (nb * tid) / nth;
+                    const int64_t b1 = (nb * (tid + 1)) / nth;
+                    ths.emplace_back(work, b0, b1);
+                }
+                for (auto& th : ths) th.join();
+            } else {
+                work(0, nb);
+            }
+            if (cudaMemcpy(tmp, q4_stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
+            kernels::df2_q4_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols / 2, (int) t.cols, nb, nullptr);
+            if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: weight conversion failed"; return false; }
+            t.dtype = "q4_0";
+            q4_ = true;
+        } else if (t.dtype == "q8_0") {   // GGUF blocks -> the tiled qs plane at the tensor's offset, then the d plane (same total bytes)
             if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
             kernels::df2_q8_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols, (int) t.cols, t.rows * t.cols / 32, nullptr);
             if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: weight conversion failed"; return false; }
@@ -361,6 +434,10 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             err = "dflash2: weight upload failed";
             return false;
         }
+    }
+    if (n_conv_q4 > 0) {
+        std::fprintf(stderr, "strata dflash2: STRATA_DF2_BODY_QUANT=q4_0 converted %d Q8_0 body tensors to Q4_0 (%.0f -> %.0f MiB in %.0f ms)\n",
+                     n_conv_q4, (double) orig_total / 1048576.0, (double) total / 1048576.0, ms_since(t_load0));
     }
     if (!make_streams(err)) return false;
     return alloc(err);

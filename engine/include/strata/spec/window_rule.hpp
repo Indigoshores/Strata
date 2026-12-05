@@ -177,6 +177,14 @@ inline double df2_marginal_slope_ms() {
     return v;
 }
 
+inline double df2_marginal_draft_ms() {
+    static const double v = [] {
+        const char* e = std::getenv("STRATA_DF2_MARGINAL_DRAFT_MS");
+        return e != nullptr && e[0] != '\0' ? std::max(0.0, std::atof(e)) : 0.0;
+    }();
+    return v;
+}
+
 inline int choose_df2_marginal_window(int cap, const float* dprob, double base_conf = 0.0,
                                       const double* cost_tbl = nullptr,
                                       double base_ms = 33.0, double slope_ms = 3.5,
@@ -184,7 +192,7 @@ inline int choose_df2_marginal_window(int cap, const float* dprob, double base_c
     if (cap <= 1) return std::max(1, cap);
     if (dprob == nullptr) return cap;
     const bool use_tbl = cost_tbl != nullptr && cost_tbl[1] > 5.0;
-    const double c1 = use_tbl ? cost_tbl[1] : (base_ms > 0.0 ? base_ms : 33.0);
+    const double c1 = (use_tbl ? cost_tbl[1] : (base_ms > 0.0 ? base_ms : 33.0)) + df2_marginal_draft_ms();
     const double slope = slope_ms > 0.0 ? slope_ms : 3.5;
     const double min_dc = std::max(0.50, 0.04 * c1);
     const double max_dc = std::max(min_dc, 0.20 * c1);

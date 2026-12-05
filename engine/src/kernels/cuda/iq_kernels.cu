@@ -109,6 +109,22 @@ __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_
     return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
 #endif
 }
+// Compile-time immediate IQ4_NL / IQ4_XS codebook lookup (exact match to kvalues_iq4nl:
+// {-127,-104,-83,-65}, {-49,-35,-22,-10}, {1,13,25,38}, {53,69,89,113}), avoiding constant-cache loads on Wave32 HIP.
+__device__ __forceinline__ int2 get_int_iq4nl(const int& q4) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    constexpr uint32_t w0 = 0xBFAD9881u, w1 = 0xF6EADDCFu, w2 = 0x26190D01u, w3 = 0x71594535u;
+    const uint32_t q_even = (uint32_t) q4, q_odd = (uint32_t) q4 >> 4;
+    const uint32_t el = __builtin_amdgcn_perm(w1, w0, q_even & 0x07070707u);
+    const uint32_t ol = __builtin_amdgcn_perm(w1, w0, q_odd & 0x07070707u);
+    const uint32_t eh = __builtin_amdgcn_perm(w3, w2, q_even & 0x07070707u);
+    const uint32_t oh = __builtin_amdgcn_perm(w3, w2, q_odd & 0x07070707u);
+    return make_int2((int) __builtin_amdgcn_perm(eh, el, 0x03020100u | ((q_even & 0x08080808u) >> 1)),
+                     (int) __builtin_amdgcn_perm(oh, ol, 0x03020100u | ((q_odd & 0x08080808u) >> 1)));
+#else
+    return get_int_from_table_16(q4, kvalues_iq4nl);
+#endif
+}
 #define ggml_cuda_dp4a(a, b, c) STRATA_DP4A((a), (b), (c))
 
 // ---------------------------------------------------------------- the dot products (vecdotq.cuh)
@@ -351,7 +367,7 @@ __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(const void* __restrict__ vb
 #pragma unroll
     for (int l = 0; l < 2; ++l) {
         const int aux_q4 = get_int_b2(bq4->qs, iqs + l);
-        const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
+        const int2 v = get_int_iq4nl(aux_q4);
         sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
         sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
     }
@@ -369,14 +385,14 @@ __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(const void* __restrict__ vb
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int aux_q4 = get_int_b4(bq4->qs, iqs + j);
-        const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
+        const int2 v = get_int_iq4nl(aux_q4);
         const int u0 = get_int_b4(bq8_1[iqs / 4].qs, j + 0);
         const int u1 = get_int_b4(bq8_1[iqs / 4].qs, j + 4);
         sumi = ggml_cuda_dp4a(v.x, u0, sumi);
         sumi = ggml_cuda_dp4a(v.y, u1, sumi);
     }
     const int ls = ((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4);
-    sumi *= ls - 32;
+    sumi = iq_mul24(sumi, ls - 32);
     const float d = __half2float(bq4->d) * __low2float(bq8_1[iqs / 4].ds);
     return d * sumi;
 }
@@ -1412,7 +1428,7 @@ template<> struct Split<20> {   // IQ4_NL
         const block_iq4_nl* bq4 = (const block_iq4_nl*) vbq + kbx;
         W r;
 #pragma unroll
-        for (int l = 0; l < 2; ++l) r.v[l] = get_int_from_table_16(get_int_b2(bq4->qs, iqs + l), kvalues_iq4nl);
+        for (int l = 0; l < 2; ++l) r.v[l] = get_int_iq4nl(get_int_b2(bq4->qs, iqs + l));
         r.dw = __half2float(bq4->d);
         return r;
     }
@@ -1446,7 +1462,7 @@ template<> struct Split<23> {   // IQ4_XS
         const block_iq4_xs* bq4 = (const block_iq4_xs*) vbq + kbx;
         W r;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) r.v[j] = get_int_from_table_16(get_int_b4(bq4->qs, iqs + j), kvalues_iq4nl);
+        for (int j = 0; j < 4; ++j) r.v[j] = get_int_iq4nl(get_int_b4(bq4->qs, iqs + j));
         r.ls = ((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4);
         r.dw = __half2float(bq4->d);
         return r;
@@ -1460,7 +1476,7 @@ template<> struct Split<23> {   // IQ4_XS
             sumi = ggml_cuda_dp4a(r.v[j].x, u0, sumi);
             sumi = ggml_cuda_dp4a(r.v[j].y, u1, sumi);
         }
-        sumi *= r.ls - 32;
+        sumi = iq_mul24(sumi, r.ls - 32);
         const float d = r.dw * __low2float(bq8_1[iqs / 4].ds);
         return d * sumi;
     }
@@ -3995,7 +4011,7 @@ template<bool NT> struct S26Split<20, NT> {   // IQ4_NL
         const block_iq4_nl* bq4 = (const block_iq4_nl*) vbq + kbx;
         W r;
 #pragma unroll
-        for (int l = 0; l < 2; ++l) r.v[l] = get_int_from_table_16(ldb2<NT>(bq4->qs, iqs + l), kvalues_iq4nl);
+        for (int l = 0; l < 2; ++l) r.v[l] = get_int_iq4nl(ldb2<NT>(bq4->qs, iqs + l));
         r.dw = ldhalf<NT>(&bq4->d);
         return r;
     }
@@ -4265,12 +4281,8 @@ __global__ void s26_swiglu_q8_1_kernel(const float* __restrict__ gate, const flo
     const float xi = __fmul_rn(g / (1.0f + __expf(-g)), up[i]);   // nvcc ignores the clang pragma: the product is rounded by hand, as swiglu_q8_1_entries_kernel does (#5100)
 #endif
     h[i] = xi;
-    float amax = fabsf(xi), sum = xi;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        sum += __shfl_xor_sync(0xffffffffu, sum, o);
-    }
+    const float amax = warp_max(fabsf(xi));
+    const float sum = warp_sum(xi);
     const float d = q8_1_finite(amax / 127.0f);   // #606: as native_quantize_q8_1_kernel - finite blocks bit for bit
     const int8_t q = q8_1_quant(xi, d, amax);
     const long long ib = i / 32, iqs = i % 32;
@@ -7526,6 +7538,17 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
     if (sm86_down_ws(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out)) {
         check("native_expert_grouped/down sm86_ws");
+        return;
+    }
+    // Opt-in STRATA_S26_DOWN_IQ4NL=1: route all IQ4_NL (type 20) down projections (including IQ4_XS/IQ3_XXS/IQ2_S
+    // gate/up layers) through the zero-spill balanced S26 Wave32 down kernel (exact bitwise match to launch_down<20>).
+    static const bool s26_down20 = [] { const char* v = std::getenv("STRATA_S26_DOWN_IQ4NL"); return v && v[0] == '1'; }();
+    if (s26_down20 && L.d_type == 20 && L.had_block == 0 && L.tail_off == 0 && L.n_embd == 2560 && L.n_ff == 640) {
+        static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
+        const dim3 gd26((unsigned) (L.n_embd / (8 * 4)), (unsigned) cap_groups);
+        if (ts) s26_down_l_kernel<true, 4, true, true, 1><<<gd26, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else    s26_down_l_kernel<true, 4, true, false, 1><<<gd26, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        check("native_expert_grouped/down s26");
         return;
     }
 #if STRATA_EXP_LAYOUTS
