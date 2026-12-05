@@ -9878,6 +9878,21 @@ int main(int argc, char** argv) {
             used += b;
             sized_slots.push_back((int64_t) nib::slot_bytes(pr.first));
         }
+        {
+            const char* fl_env = std::getenv("STRATA_FAST_LOAD");
+            const bool fl_want = (fl_env == nullptr || std::atoi(fl_env) != 0);
+            if (fl_want && !nib::any_on() && !o.expert_cache_per_layer && sized_slots.size() == profile.size() &&
+                !sized_slots.empty() && used + (1ULL << 30) <= cap) {
+                std::sort(profile.begin(), profile.end(), [](const auto& a, const auto& b) {
+                    if (a.first != b.first) return a.first < b.first;
+                    return a.second < b.second;
+                });
+                sized_slots.clear();
+                for (const auto& pr : profile) {
+                    sized_slots.push_back((int64_t) nib::slot_bytes(pr.first));
+                }
+            }
+        }
         // #831: the sized-slots loop walks the profile's pairs, so the profile's length is the ceiling; an explicit
         // --expert-cache above it used to be cut with no word.  A warning only (what is allocated does not change).
         if (!auto_cache && o.expert_cache > 0 && sized_slots.size() == profile.size() && (size_t) o.expert_cache > profile.size())
@@ -10157,7 +10172,12 @@ int main(int argc, char** argv) {
         auto read_batch = [&](int64_t at) { src.prefetch_pairs(profile.data() + at, std::min<int64_t>(64, want - at)); };
         // mapped reads: advise the next `fill_ahead` pairs so their reads overlap; STRATA_FILL_AHEAD=0 turns it off
         int64_t fill_ahead = 0;
-        if (!per_layer && srcp == &src && !src.unbuffered()) {
+        const bool fast_load = [&] {
+            if (nib::any_on() || per_layer || srcp != &src || src.unbuffered()) return false;
+            const char* v = std::getenv("STRATA_FAST_LOAD");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        if (!fast_load && !per_layer && srcp == &src && !src.unbuffered()) {
             const char* v = std::getenv("STRATA_FILL_AHEAD");
             fill_ahead = v == nullptr ? 256 : std::max(0, std::atoi(v));
             if (fill_ahead > 0 && !src.advise_pairs(profile.data(), std::min<int64_t>(fill_ahead, want))) fill_ahead = 0;
@@ -10174,29 +10194,136 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        for (int64_t i = 0; i < want; ++i) {
-            if (!per_layer && srcp == &src && src.unbuffered() && i % 64 == 0) {
-                if (ahead.valid()) ahead.get();
-                else read_batch(i);
-                if (i + 64 < want) ahead = std::async(std::launch::async, [&read_batch](int64_t b) { strata::aux_cpus::pin_current_thread(); read_batch(b); }, i + 64);
+        if (fast_load) {
+            strata::core::ExpertCache::BulkUploadSession bulk_session(xcache);
+            if (!bulk_session.init(err)) {
+                std::fprintf(stderr, "strata generate: BulkUploadSession init failed: %s; falling back to legacy loader\n", err.c_str());
+                goto legacy_fill;
             }
-            if (fill_ahead > 0 && i + fill_ahead < want) (void) src.advise_pairs(profile.data() + i + fill_ahead, 1);
-            const int32_t slot = xcache.admit(profile[(size_t) i].first, profile[(size_t) i].second);
-            if (slot == strata::core::kNotResident) {
-                if (per_layer) continue;
-                break;
+            const int64_t prefetch_window = [] {
+                int64_t w = 192;
+                const char* env = std::getenv("STRATA_PREFETCH_WINDOW");
+                if (env && *env) {
+                    char* end = nullptr;
+                    long long val = std::strtoll(env, &end, 10);
+                    if (end != env && val > 0) w = static_cast<int64_t>(val);
+                }
+                if (w < 8) w = 8;
+                if (w > 512) w = 512;
+                return w;
+            }();
+            const bool file_release = [] {
+                const char* v = std::getenv("STRATA_FILE_RELEASE");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+
+            struct PendingItem {
+                int32_t slot;
+                int32_t layer;
+                int32_t expert;
+            };
+            std::vector<PendingItem> pending;
+            pending.reserve(static_cast<size_t>(want));
+            for (int64_t i = 0; i < want; ++i) {
+                const int32_t layer = profile[(size_t) i].first;
+                const int32_t expert = profile[(size_t) i].second;
+                const int32_t slot = xcache.admit(layer, expert);
+                if (slot == strata::core::kNotResident) {
+                    if (per_layer) continue;
+                    break;
+                }
+                pending.push_back({slot, layer, expert});
             }
-            const uint8_t* b = srcp->blob_stable(profile[(size_t) i].first, profile[(size_t) i].second);
-            const bool nib_pair = nib_x.active() && nib::layer(profile[(size_t) i].first).on;   // STRATA_EXPERT_NIBBLE
-            if (b == nullptr || !(nib_pair ? nib_x.add(profile[(size_t) i].first, profile[(size_t) i].second, slot, b, err)
-                                           : xcache.fill_slot_blocking(slot, b, err,
-                    (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first)))) {
-                std::fprintf(stderr, "strata generate: the profile fill failed at pair %lld: %s\n",
-                             (long long) i, err.c_str());
+
+            std::sort(pending.begin(), pending.end(), [](const PendingItem& a, const PendingItem& b) {
+                if (a.layer != b.layer) return a.layer < b.layer;
+                return a.expert < b.expert;
+            });
+
+            std::vector<std::pair<int32_t, int32_t>> sorted_pairs;
+            sorted_pairs.reserve(pending.size());
+            for (const auto& pi : pending) sorted_pairs.emplace_back(pi.layer, pi.expert);
+
+            const int64_t total_pending = static_cast<int64_t>(pending.size());
+            std::future<void> pf_ahead;
+            if (total_pending > 0) {
+                (void) src.advise_pairs(sorted_pairs.data(),
+                                        std::min<int64_t>(total_pending, prefetch_window));
+            }
+
+            for (int64_t w = 0; w < total_pending; w += prefetch_window) {
+                const int64_t w_end = std::min(w + prefetch_window, total_pending);
+                if (pf_ahead.valid()) pf_ahead.get();
+                const int64_t next_advise_start = w + prefetch_window;
+                if (next_advise_start < total_pending) {
+                    const int64_t next_advise_count = std::min<int64_t>(prefetch_window, total_pending - next_advise_start);
+                    pf_ahead = std::async(std::launch::async, [&src, &sorted_pairs, next_advise_start, next_advise_count] {
+                        (void) src.advise_pairs(sorted_pairs.data() + next_advise_start, next_advise_count);
+                    });
+                }
+
+                std::vector<strata::core::ExpertCache::BulkUploadSession::Item> items;
+                items.reserve(static_cast<size_t>(w_end - w));
+                for (int64_t i = w; i < w_end; ++i) {
+                    const auto& pi = pending[(size_t) i];
+                    const int64_t sz = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(pi.layer);
+                    items.push_back({pi.slot, nullptr, sz, srcp, pi.layer, pi.expert});
+                    fill_bytes += (uint64_t) sz;
+                    ++prefilled;
+                }
+
+                if (!items.empty() && !bulk_session.upload(items.data(), items.size(), err)) {
+                    if (pf_ahead.valid()) pf_ahead.get();
+                    std::fprintf(stderr, "strata generate: bulk upload failed at window [%lld, %lld): %s\n",
+                                 (long long) w, (long long) w_end, err.c_str());
+                    return 1;
+                }
+
+                if (file_release && w >= prefetch_window) {
+                    for (int64_t i = w - prefetch_window; i < w; ++i) {
+                        const auto& pi = pending[(size_t) i];
+                        (void) srcp->release(pi.layer, pi.expert);
+                    }
+                }
+            }
+            if (pf_ahead.valid()) pf_ahead.get();
+            if (!bulk_session.finish(err)) {
+                std::fprintf(stderr, "strata generate: bulk upload session finish failed: %s\n", err.c_str());
                 return 1;
             }
-            fill_bytes += strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first);
-            ++prefilled;
+            if (file_release && total_pending > 0) {
+                const int64_t last_w = ((total_pending - 1) / prefetch_window) * prefetch_window;
+                for (int64_t i = last_w; i < total_pending; ++i) {
+                    const auto& pi = pending[(size_t) i];
+                    (void) srcp->release(pi.layer, pi.expert);
+                }
+            }
+        } else {
+        legacy_fill:
+            for (int64_t i = 0; i < want; ++i) {
+                if (!per_layer && srcp == &src && src.unbuffered() && i % 64 == 0) {
+                    if (ahead.valid()) ahead.get();
+                    else read_batch(i);
+                    if (i + 64 < want) ahead = std::async(std::launch::async, [&read_batch](int64_t b) { strata::aux_cpus::pin_current_thread(); read_batch(b); }, i + 64);
+                }
+                if (fill_ahead > 0 && i + fill_ahead < want) (void) src.advise_pairs(profile.data() + i + fill_ahead, 1);
+                const int32_t slot = xcache.admit(profile[(size_t) i].first, profile[(size_t) i].second);
+                if (slot == strata::core::kNotResident) {
+                    if (per_layer) continue;
+                    break;
+                }
+                const uint8_t* b = srcp->blob_stable(profile[(size_t) i].first, profile[(size_t) i].second);
+                const bool nib_pair = nib_x.active() && nib::layer(profile[(size_t) i].first).on;   // STRATA_EXPERT_NIBBLE
+                if (b == nullptr || !(nib_pair ? nib_x.add(profile[(size_t) i].first, profile[(size_t) i].second, slot, b, err)
+                                               : xcache.fill_slot_blocking(slot, b, err,
+                        (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first)))) {
+                    std::fprintf(stderr, "strata generate: the profile fill failed at pair %lld: %s\n",
+                                 (long long) i, err.c_str());
+                    return 1;
+                }
+                fill_bytes += strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first);
+                ++prefilled;
+            }
         }
         if (nib_x.active() && !nib_x.finish(err)) {
             std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: CUDA0: %s\n", err.c_str());

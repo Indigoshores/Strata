@@ -32,6 +32,8 @@
 
 namespace strata::core {
 
+class ExpertSource;
+
 /// Where one expert's VRAM lives, or -1.  `int32_t` and not a bool because the slot index is what the kernel
 /// needs, and a table that has to be re-derived from a bitmask is a table that will be re-derived differently
 /// in the two places that use it.
@@ -223,6 +225,48 @@ public:
 
     /// Slots filled so far, for the startup report.
     int64_t fills() const { return fills_; }
+    void increment_fills(int64_t count = 1) { fills_ += count; }
+
+    /// Bulk upload session for startup loading (STRATA_FAST_LOAD=1).
+    /// Double-buffered pinned host ring + async H2D stream + worker pool to overlap multi-threaded reads with DMA.
+    class BulkUploadSession {
+    public:
+        struct Item {
+            int32_t slot = -1;
+            const uint8_t* host_blob = nullptr;
+            int64_t bytes = 0;
+            ExpertSource* src = nullptr;
+            int32_t layer = -1;
+            int32_t expert = -1;
+        };
+
+        explicit BulkUploadSession(ExpertCache& cache);
+        ~BulkUploadSession();
+        BulkUploadSession(const BulkUploadSession&) = delete;
+        BulkUploadSession& operator=(const BulkUploadSession&) = delete;
+
+        bool init(std::string& err);
+        bool upload(const Item* items, size_t count, std::string& err);
+        bool finish(std::string& err);
+
+        size_t retained_staging_bytes() const {
+            return (buf_[0] ? ring_bytes_ : 0) + (buf_[1] ? ring_bytes_ : 0);
+        }
+        size_t ring_bytes() const { return ring_bytes_; }
+
+    private:
+        size_t ring_bytes_ = 64 * 1024 * 1024;
+        ExpertCache& cache_;
+        uint8_t* buf_[2] = {nullptr, nullptr};
+        void* stream_ = nullptr;
+        void* events_[2] = {nullptr, nullptr};
+        bool event_recorded_[2] = {false, false};
+        int active_buf_ = 0;
+        bool initialized_ = false;
+
+        struct WorkerPool;
+        std::unique_ptr<WorkerPool> pool_;
+    };
 
     /// STRATA_EXPERT_NIBBLE=1 (strata/core/expert_nibble.hpp): called once the startup fill has written every slot
     /// (some of them as 4-bit codes, not GGUF blocks) and checked them.  From then on no slot may be written through
